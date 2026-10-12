@@ -1,0 +1,12 @@
+[package]
+name = "hep-columns"
+description = "Column operations on plain event and jagged arrays, each the Rust form of one NumPy, Awkward Array or Coffea call"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
