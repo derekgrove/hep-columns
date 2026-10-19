@@ -1,11 +1,11 @@
+//! Column operations on plain arrays, written to be read.
+//!
 //! Lifted from Rapidity `kernels/` on 2026-10-12, where the expression evaluator's fixture
 //! compares every operation with Python (`tests/definition.rs`, 143 expressions).
 //!
-//! Column operations on plain arrays, written to be read.
-//!
 //! Each function here is the Rust form of one NumPy, Awkward Array or Coffea call, and
 //! says which in its first line. The functions know nothing of `.rvr` files, expressions or
-//! the board: they take slices of numbers and give back vectors of numbers, so a physicist
+//! any program: they take slices of numbers and give back vectors of numbers, so a physicist
 //! can check a formula without reading anything else.
 //!
 //! Two layouts are used:
@@ -52,3 +52,8 @@ pub fn events(offsets: &[usize]) -> usize {
 pub fn members(offsets: &[usize], event: usize) -> std::ops::Range<usize> {
     offsets[event]..offsets[event + 1]
 }
+
+/// The README's examples, compiled and run as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
