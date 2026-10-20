@@ -1,8 +1,5 @@
 //! Column operations on plain arrays, written to be read.
 //!
-//! Lifted from Rapidity `kernels/` on 2026-10-12, where the expression evaluator's fixture
-//! compares every operation with Python (`tests/definition.rs`, 143 expressions).
-//!
 //! Each function here is the Rust form of one NumPy, Awkward Array or Coffea call, and
 //! says which in its first line. The functions know nothing of `.rvr` files, expressions or
 //! any program: they take slices of numbers and give back vectors of numbers, so a physicist

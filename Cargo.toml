@@ -1,6 +1,6 @@
 [package]
 name = "hep-columns"
-version = "0.1.0"
+version = "0.1.1"
 description = "Column operations on event and jagged arrays (delta R, masses, pairs, argmin), each the Rust form of one NumPy, Awkward Array or Coffea call"
 keywords = ["hep", "physics", "awkward", "jagged", "columnar"]
 categories = ["science", "mathematics"]
