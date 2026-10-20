@@ -5,10 +5,17 @@ description = "Column operations on event and jagged arrays (delta R, masses, pa
 keywords = ["hep", "physics", "awkward", "jagged", "columnar"]
 categories = ["science", "mathematics"]
 readme = "README.md"
-authors.workspace = true
-repository.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
+authors = ["Derek Grove <derek.william.grove@cern.ch>"]
+repository = "https://gitlab.cern.ch/dgrove/hep-columns"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT"
 
 [dependencies]
+
+[profile.release]
+debug = 1
+
+# Dependencies (decompression, TLS, JSON) optimized in dev and test builds; this crate as usual.
+[profile.dev.package."*"]
+opt-level = 2

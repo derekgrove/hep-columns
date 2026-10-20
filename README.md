@@ -18,5 +18,4 @@ assert!((hep_columns::angles::delta_r(0.1, 0.0, -0.4, 3.0) - 3.0414).abs() < 1e-
 
 Checked against NumPy 2.5.1, Awkward Array 2.12.0, coffea 2026.7.0 and vector 1.8.1.
 
-Part of [hep-crates](https://gitlab.cern.ch/dgrove/hep-crates), Rust tools for high-energy
-physics that are published one crate per tool. Licensed under the MIT license.
+Source: <https://gitlab.cern.ch/dgrove/hep-columns>. Licensed under the MIT license.
