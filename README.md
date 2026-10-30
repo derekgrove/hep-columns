@@ -4,7 +4,8 @@ Column operations on plain arrays of events: one value per event, or a list per 
 offsets plus values. Δφ and ΔR, four-momenta and the mass of a sum or of pairs, argmin and
 argmax, stable ordering, take by position, pairs, the nearest or farthest member of another list,
 and bit unpacking. Each function is the Rust form of one NumPy, Awkward Array or Coffea call and
-names it in its first line; all are computed in 64 bits. No dependencies.
+names it in its first line; all are computed in 64 bits. Its one dependency, the `libm` crate,
+computes cos, sin, cosh and sinh, so every platform gives the same bits.
 
 ```rust
 // Two events: the first with two muons, the second with none.

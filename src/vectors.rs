@@ -20,12 +20,12 @@ impl Momentum {
     /// rather than being squared away.
     /// <https://coffea-hep.readthedocs.io/en/latest/api/coffea.nanoevents.methods.vector.PtEtaPhiMLorentzVector.html>
     pub fn from_detector(pt: f64, eta: f64, phi: f64, mass: f64) -> Self {
-        let p = pt * eta.cosh();
+        let p = pt * libm::cosh(eta);
         Self {
             e: (p * p + mass * mass.abs()).sqrt(),
-            px: pt * phi.cos(),
-            py: pt * phi.sin(),
-            pz: pt * eta.sinh(),
+            px: pt * libm::cos(phi),
+            py: pt * libm::sin(phi),
+            pz: pt * libm::sinh(eta),
         }
     }
 
@@ -112,6 +112,13 @@ mod tests {
         assert!((masses[1] - 0.5).abs() < 1e-12);
         assert_eq!(masses[2], 0.0);
         assert_eq!(pair_mass(&[0], &[1], &pt, &eta, &phi, None), masses[..1]);
+    }
+
+    #[test]
+    fn every_platform_gives_the_same_bits() {
+        // libm's bits on every platform; macOS's own cos, sin, cosh and sinh give 0x405fa98e1ff1ceef.
+        let m = mass_per_event(&[0, 2], &[40.0, 27.9], &[0.62, -1.89], &[0.3, -2.6], Some(&[4.1, 0.0]));
+        assert_eq!(m[0].to_bits(), 0x405fa98e1ff1cef1);
     }
 
     #[test]
