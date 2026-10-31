@@ -106,6 +106,34 @@ pub fn take(
     }
 }
 
+/// For each event, the members of several lists one after another, in the order the lists are
+/// given; `None` when the lists do not cover the same number of events. Each list is its offsets
+/// and values.
+///
+/// Reproduces `ak.concatenate(lists, axis=1)`, which refuses such lists too.
+/// <https://awkward-array.org/doc/main/reference/generated/ak.concatenate.html>
+pub fn join<T: Copy>(lists: &[(&[usize], &[T])]) -> Option<Jagged<T>> {
+    let count = lists.first().map_or(0, |(offsets, _)| events(offsets));
+    if lists.iter().any(|(offsets, _)| events(offsets) != count) {
+        return None;
+    }
+    let held = |offsets: &[usize]| offsets.last().unwrap_or(&0) - offsets.first().unwrap_or(&0);
+    let mut joined = Jagged {
+        offsets: Vec::with_capacity(count + 1),
+        values: Vec::with_capacity(lists.iter().map(|(offsets, _)| held(offsets)).sum()),
+    };
+    joined.offsets.push(0);
+    for event in 0..count {
+        for (offsets, values) in lists {
+            joined
+                .values
+                .extend_from_slice(&values[members(offsets, event)]);
+        }
+        joined.offsets.push(joined.values.len());
+    }
+    Some(joined)
+}
+
 /// Every pair of distinct members of each event's list, each pair once, as two positions
 /// into the values: (0,1), (0,2), …, (1,2), …. A list of fewer than two members has no pairs.
 ///
@@ -144,6 +172,17 @@ pub fn pair_count(offsets: &[usize]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_lays_each_events_lists_one_after_another() {
+        // ak.concatenate([[[1, 2], [], [3]], [[9], [8], []]], axis=1) is [[1, 2, 9], [8], [3]].
+        let joined = join(&[(&[0, 2, 2, 3], &[1, 2, 3]), (&[0, 1, 2, 2], &[9, 8])]).unwrap();
+        assert_eq!(joined.offsets, [0, 3, 4, 5]);
+        assert_eq!(joined.values, [1, 2, 9, 8, 3]);
+        assert_eq!(join::<f64>(&[]).unwrap().offsets, [0]);
+        // Lists over different numbers of events, which ak.concatenate refuses.
+        assert_eq!(join(&[(&[0, 1, 2], &[1.0, 2.0]), (&[0, 1], &[3.0])]), None);
+    }
 
     const OFFSETS: [usize; 5] = [0, 3, 4, 4, 7];
     const VALUES: [f64; 7] = [3.0, f64::NAN, 1.0, f64::NAN, 2.0, 2.0, 1.0];
