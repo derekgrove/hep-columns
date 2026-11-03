@@ -2,7 +2,8 @@
 
 use std::f64::consts::{PI, TAU};
 
-/// The difference in azimuth `a - b`, wrapped into [-pi, pi).
+/// The difference in azimuth `a - b`, wrapped into [-pi, pi]: the remainder is exact, but adding
+/// a whole turn to a tiny negative one rounds to the turn itself, which gives +pi.
 ///
 /// Reproduces coffea's `a.delta_phi(b)`, which is `(a - b + pi) % (2 pi) - pi` with Python's
 /// remainder; that remainder is never negative for a positive divisor, which is what wraps
@@ -35,6 +36,8 @@ mod tests {
         // remainder does.
         assert_eq!(delta_phi(0.0, PI), -PI);
         assert_eq!(delta_phi(0.5, 0.5), 0.0);
+        // A remainder just below 0, plus a whole turn, rounds to the turn: the upper end, +pi.
+        assert_eq!(delta_phi(0.0, 3.1415926535897936), PI);
     }
 
     #[test]

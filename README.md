@@ -32,7 +32,8 @@ assert!(members(&offsets, 1).is_empty());
 
 ## 2. Angular separations (`angles`)
 
-`delta_phi(a, b)` is the difference in azimuth wrapped into [−π, π), and `delta_r(η₁, φ₁, η₂, φ₂)`
+`delta_phi(a, b)` is the difference in azimuth wrapped into [−π, π] (+π only where rounding a
+remainder just below 0 up by a whole turn gives it), and `delta_r(η₁, φ₁, η₂, φ₂)`
 is √(Δη² + Δφ²). They reproduce coffea's `delta_phi` and `delta_r`.
 
 ```rust

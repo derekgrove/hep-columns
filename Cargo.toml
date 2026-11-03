@@ -1,6 +1,6 @@
 [package]
 name = "hep-columns"
-version = "0.1.3"
+version = "0.1.4"
 description = "Column operations on event and jagged arrays (delta R, sums of four-momenta, pairs, joins, argmin), each the Rust form of one NumPy, Awkward Array, Coffea or vector call"
 keywords = ["hep", "physics", "awkward", "jagged", "columnar"]
 categories = ["science", "mathematics"]
@@ -12,7 +12,8 @@ rust-version = "1.91"
 license = "MIT"
 
 [dependencies]
-libm = "0.2"
+# Pinned exactly: a function, once released, keeps its results.
+libm = "=0.2.16"
 
 [profile.release]
 debug = 1
