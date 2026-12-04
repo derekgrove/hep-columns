@@ -16,6 +16,8 @@ mod math;
 
 pub mod analysis;
 pub mod angles;
+#[cfg(feature = "arrow")]
+pub mod arrow;
 pub mod bits;
 pub mod hist;
 pub mod lists;
@@ -1052,6 +1054,7 @@ mod tests {
             include_str!("tables.rs"),
             include_str!("vectors.rs"),
             include_str!("analysis.rs"),
+            include_str!("arrow.rs"),
             include_str!("hist.rs"),
             include_str!("root.rs"),
         ];

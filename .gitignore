@@ -2,3 +2,12 @@ target/
 
 # Local GitLab project avatar source & renders
 .avatar/
+
+# Python build artifacts
+python/target/
+python/dist/
+**/__pycache__/
+*.so
+*.pyd
+*.whl
+*.egg-info/

@@ -4,9 +4,9 @@ Zero-dependency, deterministic columnar operations on HEP event and jagged array
 
 Each operation is the Rust counterpart of one NumPy, Awkward Array, coffea, or vector call, and reproduces its result except where documented otherwise. Floating-point arithmetic runs in 64 bits (`f64`), widening `f32` NanoAOD slices losslessly in registers without allocating a copy; whole numbers are compared as whole numbers.
 
-**`1.x` stability guarantee:** All transcendental kernels are vendored in pure safe Rust from IEEE-754 `libm 0.2.16`, guaranteeing bit-for-bit (`0 ULP`) cross-platform determinism across architectures and `1.x` releases with zero default dependencies. Public error enums (`LayoutError`, `HistFillError`, `RootColumnError`) are `#[non_exhaustive]` so `1.x` releases can add variants without breaking downstream callers.
+**`1.x` stability guarantee:** All transcendental kernels are vendored in pure safe Rust from IEEE-754 `libm 0.2.16`, guaranteeing bit-for-bit (`0 ULP`) cross-platform determinism across architectures and `1.x` releases with zero default dependencies. Public error enums (`LayoutError`, `HistFillError`, `RootColumnError`, `ArrowColumnError`) are `#[non_exhaustive]` so `1.x` releases can add variants without breaking downstream callers.
 
-Checked against NumPy 2.5.1, Awkward Array 2.12.0, coffea 2026.7.0, and vector 1.8.1. Minimum Rust version: 1.87.
+Checked against NumPy 2.5.1, Awkward Array 2.12.0, coffea 2026.7.0, and vector 1.8.1. Minimum Rust version: 1.88 (default zero-dependency build works on older toolchains; the optional `arrow` feature requires Rust 1.88).
 
 ## 1. Data layout, prelude, views, and plans
 
@@ -287,16 +287,42 @@ assert_eq!(sumw, [1.0, 2.0, 3.0, 0.0, 4.0]);
 assert_eq!(sumw2, [1.0, 4.0, 9.0, 0.0, 16.0]);
 ```
 
-## 10. Optional Cargo features and ROOT/UHI ecosystem
+## 10. Optional Cargo features and Arrow/ROOT/UHI ecosystem
 
 All features are off by default (`default = []`, zero dependencies):
 
 | feature | dependency | adds |
 |---|---|---|
+| `arrow` | `arrow-array`, `arrow-buffer`, `arrow-schema` 60 | `arrow` module converting Apache Arrow arrays to and from `hep-columns` layouts (handling sliced arrays with `offsets[0] > 0` cleanly): `ArrowColumnError`, `offsets_i32`, `offsets_i64`, `from_list_array`, `from_large_list_array`, `from_list_array_nullable`, `from_large_list_array_nullable`, `from_list_array_bool`, `from_large_list_array_bool`, `from_list_array_bool_nullable`, `from_large_list_array_bool_nullable`, `primitive_values`, `from_primitive_array`, `from_primitive_array_nullable`, `from_boolean_array`, `from_boolean_array_nullable`, `to_list_array`, `to_large_list_array`, `to_list_array_nullable`, `to_large_list_array_nullable`, `to_list_array_bool`, `to_large_list_array_bool`, `to_list_array_bool_nullable`, `to_large_list_array_bool_nullable`, `to_primitive_array`, `to_primitive_array_nullable`, `to_boolean_array`, `to_boolean_array_nullable` |
 | `rayon` | `rayon 1` | thresholded event-chunked parallelism for large `vectors` and `tables` workloads (0-ULP identical to serial) |
 | `hist` | `hep-hist 0.1` | `hist::{fill_histogram_1d, fill_histogram_2d, fill_histogram_category_int, fill_histogram_bool, HistFillError}` |
 | `root` | `hep-root 0.4` | `root` module decoding `hep_root::Values` into `Jagged<T>` / `Vec<T>`: `offsets`, `RootColumnError`, `jagged_f32`, `jagged_f64`, `jagged_i8`, `jagged_u8`, `jagged_i16`, `jagged_u16`, `jagged_i32`, `jagged_u32`, `jagged_i64`, `jagged_u64`, `jagged_bool`, `flat_f32`, `flat_f64`, `flat_i8`, `flat_u8`, `flat_i16`, `flat_u16`, `flat_i32`, `flat_u32`, `flat_i64`, `flat_u64`, `flat_bool` |
 | `serde` | `serde 1` | `Serialize` / `Deserialize` on `Jagged`, `Selection`, `Order`, `Pairs`, `Triplets`, `CartesianPairs`, `Momentum`, `Transverse`, `OwnedParticles`, `Match`, `CutflowStep`, `PackedSelection`, `WeightStats`, `Weights`, `LumiMask` |
+
+With `features = ["arrow"]`, Arrow `ListArray` / `LargeListArray` / `PrimitiveArray` / `BooleanArray` columns interoperate directly with `hep-columns` (including zero-copy `primitive_values` borrowing and sliced arrays with `offsets[0] > 0`):
+
+```rust,ignore
+use arrow_array::types::{Float32Type, Float64Type};
+use arrow_array::ListArray;
+use hep_columns::arrow::{from_list_array, to_list_array};
+use hep_columns::vectors::Particles;
+
+fn dijet_masses(
+    pt_arr: &ListArray,
+    eta_arr: &ListArray,
+    phi_arr: &ListArray,
+    mass_arr: &ListArray,
+) -> Result<ListArray, hep_columns::arrow::ArrowColumnError> {
+    let pt = from_list_array::<Float32Type>(pt_arr)?;
+    let eta = from_list_array::<Float32Type>(eta_arr)?;
+    let phi = from_list_array::<Float32Type>(phi_arr)?;
+    let mass = from_list_array::<Float32Type>(mass_arr)?;
+
+    let jets = Particles::new(&pt.offsets, &pt.values, &eta.values, &phi.values, Some(&mass.values));
+    let masses = jets.pair_masses();
+    to_list_array::<Float64Type>(masses.as_slice())
+}
+```
 
 With `features = ["root", "hist"]`, an entire NanoAOD analysis runs in pure Rust from ROOT file to UHI JSON/zip histogram (compatible with Python `hist.Hist`):
 
@@ -327,6 +353,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Python package (`python/`)
+
+Python bindings (`hep-columns` on PyPI, imported as `hep_columns`) live in `python/` and are built with PyO3 (`abi3-py311`) and `maturin` against `hep-columns` with `rayon` enabled. They accept NumPy arrays, Awkward `ListOffsetArray`s, and PyArrow `ListArray`/`LargeListArray`s with zero-copy `f32`/`f64` and narrow-integer ingestion, release the GIL around compute kernels, and reproduce the exact 0-ULP Rust results. See `python/README.md` for usage and build instructions.
 
 ## References
 

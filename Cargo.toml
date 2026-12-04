@@ -1,6 +1,6 @@
 [package]
 name = "hep-columns"
-version = "1.0.0"
+version = "1.1.0"
 description = "Zero-dependency deterministic columnar operations on HEP event and jagged arrays (kinematics, delta R, filtering, reductions, combinatorics, histograms, cutflows), matching NumPy, Awkward Array, Coffea, and vector"
 keywords = ["hep", "physics", "awkward", "jagged", "columnar"]
 categories = ["science", "mathematics"]
@@ -8,21 +8,26 @@ readme = "README.md"
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-columns"
 edition = "2021"
-rust-version = "1.87"
+# Default zero-dependency build works on older Rust; the optional `arrow` feature (`arrow-array 60`) requires Rust 1.88.
+rust-version = "1.88"
 license = "MIT"
-exclude = [".avatar"]
+exclude = [".avatar", "python", ".github"]
 
 [package.metadata.docs.rs]
 all-features = true
 
 [features]
 default = []
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
 rayon = ["dep:rayon"]
 hist = ["dep:hep-hist"]
 root = ["dep:hep-root"]
 serde = ["dep:serde"]
 
 [dependencies]
+arrow-array = { version = "60", default-features = false, optional = true }
+arrow-buffer = { version = "60", default-features = false, optional = true }
+arrow-schema = { version = "60", default-features = false, optional = true }
 rayon = { version = "1", optional = true }
 hep-hist = { version = "0.1", optional = true }
 hep-root = { version = "0.4", optional = true }
