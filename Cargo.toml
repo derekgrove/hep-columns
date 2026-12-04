@@ -1,23 +1,29 @@
 [package]
 name = "hep-columns"
-version = "0.1.4"
-description = "Column operations on event and jagged arrays (delta R, sums of four-momenta, pairs, joins, argmin), each the Rust form of one NumPy, Awkward Array, Coffea or vector call"
+version = "0.2.0"
+description = "Zero-dependency deterministic columnar operations on HEP event and jagged arrays (kinematics, delta R, filtering, reductions, combinatorics, histograms, cutflows), matching NumPy, Awkward Array, Coffea, and vector"
 keywords = ["hep", "physics", "awkward", "jagged", "columnar"]
 categories = ["science", "mathematics"]
 readme = "README.md"
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-columns"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.87"
 license = "MIT"
+exclude = [".avatar"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+rayon = ["dep:rayon"]
+hist = ["dep:hep-hist"]
+root = ["dep:hep-root"]
+serde = ["dep:serde"]
 
 [dependencies]
-# Pinned exactly: a function, once released, keeps its results.
-libm = "=0.2.16"
-
-[profile.release]
-debug = 1
-
-# Dependencies (decompression, TLS, JSON) optimized in dev and test builds; this crate as usual.
-[profile.dev.package."*"]
-opt-level = 2
+rayon = { version = "1", optional = true }
+hep-hist = { version = "0.1", optional = true }
+hep-root = { version = "0.4", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }

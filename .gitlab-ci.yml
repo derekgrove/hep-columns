@@ -4,3 +4,5 @@ test:
   script:
     - cargo test --all-targets --locked
     - cargo test --doc --locked
+    - cargo test --all-targets --all-features --locked
+    - cargo test --doc --all-features --locked
