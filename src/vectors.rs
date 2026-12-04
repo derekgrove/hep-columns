@@ -2702,7 +2702,7 @@ impl<'a, F: Float> Particles<'a, F> {
     }
 
     /// Sorts each event's particles in descending order of `pt` (stable, with `NaN` first,
-    /// matching `lists::order(..., true)` and `ak.argsort(pt, axis=1, ascending=False)`).
+    /// matching [`crate::lists::argsort_desc`] and `ak.argsort(pt, axis=1, ascending=False)`).
     pub fn sort_by_pt_desc(self) -> OwnedParticles<F> {
         let n_ev = self.events();
         let offsets = self.offsets();
@@ -3143,9 +3143,9 @@ impl<'a, F: Float> Particles<'a, F> {
 
     /// Returns all unordered pairs of distinct particles within each event as a symmetric
     /// [`Pairs`] table of global indices into this view's backing columns
-    /// (delegates to [`crate::lists::pair_indices`]).
+    /// (delegates to [`crate::lists::pairs`]).
     pub fn pairs(self) -> crate::Pairs {
-        crate::lists::pair_indices(self.offsets())
+        crate::lists::pairs(self.offsets())
     }
 
     /// Returns all unordered triplets of distinct particles within each event as a [`Triplets`]
@@ -3616,34 +3616,20 @@ mod tests {
         );
 
         // pair_sum ExactSize + DoubleEnded + pair_mass + fused pair_sums / pair_masses.
-        let (p_first, p_second) = crate::lists::pairs(&offsets);
-        let ps_it = pair_sum(
-            &p_first.values,
-            &p_second,
-            &pt32,
-            &eta32,
-            &phi32,
-            Some(&mass32),
-        );
+        let p = crate::lists::pairs(&offsets);
+        let ps_it = pair_sum(&p.first, &p.second, &pt32, &eta32, &phi32, Some(&mass32));
         assert_eq!(ps_it.len(), 4);
         let ps_rev: Vec<Momentum> = ps_it.rev().collect();
         let ps_fused = pair_sums(&offsets, &pt64, &eta64, &phi64, Some(&mass64));
-        assert_eq!(ps_fused.offsets, p_first.offsets);
+        assert_eq!(ps_fused.offsets, p.offsets);
         assert_eq!(
             ps_rev.into_iter().rev().collect::<Vec<_>>(),
             ps_fused.values
         );
 
-        let pm32 = pair_mass(
-            &p_first.values,
-            &p_second,
-            &pt32,
-            &eta32,
-            &phi32,
-            Some(&mass32),
-        );
+        let pm32 = pair_mass(&p.first, &p.second, &pt32, &eta32, &phi32, Some(&mass32));
         let pm_fused = pair_masses(&offsets, &pt64, &eta64, &phi64, Some(&mass64));
-        assert_eq!(pm_fused.offsets, p_first.offsets);
+        assert_eq!(pm_fused.offsets, p.offsets);
         assert_eq!(
             pm32.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             pm_fused
@@ -4055,11 +4041,11 @@ mod tests {
         }
 
         // pair_masses & pair_sums vs lazy sequential pair_sum.
-        let (p_first, p_second) = crate::lists::pairs(&offsets);
+        let p = crate::lists::pairs(&offsets);
         let pm_fused = pair_masses(&offsets, &pt, &eta, &phi, Some(&mass));
         let ps_fused = pair_sums(&offsets, &pt, &eta, &phi, Some(&mass));
-        let pm_precomp = pair_mass(&p_first.values, &p_second, &pt, &eta, &phi, Some(&mass));
-        let pm_lazy: Vec<f64> = pair_sum(&p_first.values, &p_second, &pt, &eta, &phi, Some(&mass))
+        let pm_precomp = pair_mass(&p.first, &p.second, &pt, &eta, &phi, Some(&mass));
+        let pm_lazy: Vec<f64> = pair_sum(&p.first, &p.second, &pt, &eta, &phi, Some(&mass))
             .map(Momentum::mass)
             .collect();
         assert_eq!(pm_fused.values.len(), pm_lazy.len());

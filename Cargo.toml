@@ -1,6 +1,6 @@
 [package]
 name = "hep-columns"
-version = "0.2.0"
+version = "1.0.0"
 description = "Zero-dependency deterministic columnar operations on HEP event and jagged arrays (kinematics, delta R, filtering, reductions, combinatorics, histograms, cutflows), matching NumPy, Awkward Array, Coffea, and vector"
 keywords = ["hep", "physics", "awkward", "jagged", "columnar"]
 categories = ["science", "mathematics"]

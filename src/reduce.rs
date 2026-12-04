@@ -318,9 +318,9 @@ pub fn nan_max<F: Float>(offsets: &[usize], values: &[F]) -> Vec<Option<f64>> {
 /// Event-local 0-based position of the minimum element in each event's list, or `None` for
 /// an empty list.
 ///
-/// Delegates to [`lists::extreme_at`]`(offsets, values, false)`: ties go to the first
-/// element, a leading `NaN` is never replaced, and later `NaN`s are skipped, matching
-/// `ak.argmin(x, axis=1)` (use [`nan_argmin`] to skip all `NaN`s including leading ones).
+/// Ties go to the first element, a leading `NaN` is never replaced, and later `NaN`s are
+/// skipped, matching `ak.argmin(x, axis=1)` (use [`nan_argmin`] to skip all `NaN`s including
+/// leading ones). Supports `offsets[0] > 0`.
 /// <https://awkward-array.org/doc/main/reference/generated/ak.argmin.html>
 pub fn argmin<T: PartialOrd + Copy>(offsets: &[usize], values: &[T]) -> Vec<Option<usize>> {
     lists::extreme_at(offsets, values, false)
@@ -329,9 +329,9 @@ pub fn argmin<T: PartialOrd + Copy>(offsets: &[usize], values: &[T]) -> Vec<Opti
 /// Event-local 0-based position of the maximum element in each event's list, or `None` for
 /// an empty list.
 ///
-/// Delegates to [`lists::extreme_at`]`(offsets, values, true)`: ties go to the first
-/// element, a leading `NaN` is never replaced, and later `NaN`s are skipped, matching
-/// `ak.argmax(x, axis=1)` (use [`nan_argmax`] to skip all `NaN`s including leading ones).
+/// Ties go to the first element, a leading `NaN` is never replaced, and later `NaN`s are
+/// skipped, matching `ak.argmax(x, axis=1)` (use [`nan_argmax`] to skip all `NaN`s including
+/// leading ones). Supports `offsets[0] > 0`.
 /// <https://awkward-array.org/doc/main/reference/generated/ak.argmax.html>
 pub fn argmax<T: PartialOrd + Copy>(offsets: &[usize], values: &[T]) -> Vec<Option<usize>> {
     lists::extreme_at(offsets, values, true)

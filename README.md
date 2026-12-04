@@ -2,16 +2,19 @@
 
 Zero-dependency, deterministic columnar operations on HEP event and jagged arrays in pure safe Rust (`#![forbid(unsafe_code)]`): angular separations, four-momenta and Lorentz boosts, filtering, per-event reductions, sorting, gathering, combinatorics, generator genealogy, ΔR matching and overlap removal, bit unpacking, cutflows, event weights, luminosity masks, and histogramming.
 
-Each operation is the Rust counterpart of one NumPy, Awkward Array, coffea, or vector call, and reproduces its result except where documented otherwise. Floating-point arithmetic runs in 64 bits (`f64`), widening `f32` NanoAOD slices losslessly in registers without allocating a copy; whole numbers are compared as whole numbers. All transcendental functions use vendored IEEE-754 `libm 0.2.16` kernels so results are bit-for-bit identical on every platform with zero default dependencies.
+Each operation is the Rust counterpart of one NumPy, Awkward Array, coffea, or vector call, and reproduces its result except where documented otherwise. Floating-point arithmetic runs in 64 bits (`f64`), widening `f32` NanoAOD slices losslessly in registers without allocating a copy; whole numbers are compared as whole numbers.
+
+**`1.x` stability guarantee:** All transcendental kernels are vendored in pure safe Rust from IEEE-754 `libm 0.2.16`, guaranteeing bit-for-bit (`0 ULP`) cross-platform determinism across architectures and `1.x` releases with zero default dependencies. Public error enums (`LayoutError`, `HistFillError`, `RootColumnError`) are `#[non_exhaustive]` so `1.x` releases can add variants without breaking downstream callers.
 
 Checked against NumPy 2.5.1, Awkward Array 2.12.0, coffea 2026.7.0, and vector 1.8.1. Minimum Rust version: 1.87.
 
-## 1. Data layout, views, and plans
+## 1. Data layout, prelude, views, and plans
 
-A column holds either one value per event as a slice of length *N*, or one list per event as `(offsets, values)`: `offsets` has *N* + 1 monotonically non-decreasing entries, and event *e* owns `values[offsets[e]..offsets[e + 1]]`. This matches Awkward Array's `ListOffsetArray` directly—including sliced arrays where `offsets[0] > 0`—so no conversion is needed in either direction.
+A column holds either one value per event as a slice of length *N*, or one list per event as `(offsets, values)`: `offsets` has *N* + 1 monotonically non-decreasing entries, and event *e* owns `values[offsets[e]..offsets[e + 1]]`. This matches Awkward Array's `ListOffsetArray` directly—including sliced arrays where `offsets[0] > 0`—so no conversion is needed in either direction. Import `hep_columns::prelude::*` for the core types, traits, views, plans, and bookkeeping structs.
 
 | item | purpose |
 |---|---|
+| `prelude` | convenience re-exports (`use hep_columns::prelude::*;`) of layout helpers, traits, views, plans, `Momentum`, `Transverse`, `Particles`, `OwnedParticles`, `Directions`, `Match`, and `analysis` types |
 | `events`, `members` | event count `offsets.len().saturating_sub(1)` and event slice range `offsets[e]..offsets[e + 1]` |
 | `counts`, `counts_to_offsets`, `validate_offsets` | per-event lengths (`ak.num`), NanoAOD `nJet`→`offsets` prefix sum, layout checking (`LayoutError`) |
 | `Jagged<T>` | owned normalized `(offsets, values)` result: `as_slice`, `events`, `len`, `is_empty`, `event`, `iter_events`, `map`, and `j[e]` indexing |
@@ -22,7 +25,8 @@ A column holds either one value per event as a slice of length *N*, or one list 
 | `Float`, `IndexValue`, `BitInt` | sealed zero-copy input traits for `f32`/`f64`, signed/unsigned/`Option<usize>` indices, and `u8`–`u64`/`i8`–`i64` bitfields |
 
 ```rust
-use hep_columns::{counts, counts_to_offsets, events, members, validate_offsets, JaggedSlice};
+use hep_columns::prelude::*;
+use hep_columns::validate_offsets;
 
 // Jet pt in three events: [[65, 22, 41], [], [120, 35]], built from NanoAOD nJet counts.
 let offsets = counts_to_offsets(&[3u32, 0, 2]);
@@ -87,7 +91,7 @@ assert!(dphi.values[2].abs() < 0.3);
 Columnar functions accept `&[f32]` or `&[f64]` directly via `Float`, precompute Cartesian four-momenta in *O*(*n*) when pairs or triplets reuse particles (remaining 0-ULP identical to lazy sums), and parallelize automatically above work thresholds when the `rayon` feature is enabled:
 
 - Per-event: `sum_per_event`, `mass_per_event`, `ht`, `mht`, `type1_met_shift`.
-- Pairs, triplets, and cross-pairs: `pair_sum`, `pair_mass` (lazy/indexed v0.1.4 forms), fused `pair_sums`, `pair_masses`, `triplet_masses`, and pre-selected `pair_sums_of`, `pair_masses_of`, `triplet_sums_of`, `triplet_masses_of`, `cross_pair_sums`, `cross_pair_masses`. (Note: a zero-*p*<sub>T</sub> pair sum has `phi() == 0.0` here, where `vector` keeps the first member's `phi`.)
+- Pairs, triplets, and cross-pairs: `pair_sum`, `pair_mass` (lazy/indexed slice forms), fused `pair_sums`, `pair_masses`, `triplet_masses`, and pre-selected `pair_sums_of`, `pair_masses_of`, `triplet_sums_of`, `triplet_masses_of`, `cross_pair_sums`, `cross_pair_masses`. (Note: a zero-*p*<sub>T</sub> pair sum has `phi() == 0.0` here, where `vector` keeps the first member's `phi`.)
 - Zero-copy `Particles<'a, F>` (`new`, `try_new`, `massless`, `events`, `len`, `is_empty`, `offsets`, `pt`, `eta`, `phi`, `mass`) wraps `(offsets, pt, eta, phi, mass)` with fluent `filter`, `apply`, `filter_events`, `slice_prefix`, `concat`, `momentum`, `first_momentum`, `nth_momentum`, `sort_by_pt_desc`, `scale`, `sum_per_event`, `mass_per_event`, `ht`, `mht`, `pair_sums`, `pair_masses`, `pair_sums_of`, `pair_masses_of`, `triplet_sums_of`, `triplet_masses_of`, `cross_pair_sums`, `cross_pair_masses`, `cross_pair_sums_of`, `cross_pair_masses_of`, plus cross-module `directions`, `pairs`, `triplets`, `cartesian`, and `delta_phi_to_event`. Compaction returns `OwnedParticles<F>` (`as_view`, `events`, `len`, `is_empty`).
 
 ```rust
@@ -117,29 +121,32 @@ Most jagged operations below are also exposed directly as methods on `JaggedSlic
 | filtering & extraction | `select_mask`, `select_events`, `filter`, `filter_events`, `slice_prefix`, `firsts`, `nth`, `pad_none` | `x[mask]`, `x[evt_mask]`, `x[:, :k]`, `ak.firsts`, `ak.pad_none` |
 | missing & elementwise | `drop_none`, `fill_none`, `where_slice`, `clip_slice`, `nan_to_num` | `ak.drop_none`, `ak.fill_none`, `np.where`, `np.clip` (never panics on `NaN` or `min > max`), `np.nan_to_num` |
 | structure & stacking | `local_index`, `broadcast_event`, `flatten`, `join`, `concat_events`, `run_lengths` | `ak.local_index`, `ak.broadcast_arrays`, `ak.flatten`, `ak.concatenate(..., axis=1)` / `axis=0`, `ak.run_lengths` |
-| ordering & gathering | `extreme_at`, `order`, `argsort_asc`, `argsort_desc`, `sort_asc`, `sort_desc`, `permute`, `take`, `take_values`, `take_values_or`, `take_one` | stable sorts place **`NaN` first** in both directions (Awkward 2.12; NumPy puts `NaN` last); negative indices (NanoAOD `-1` sentinels) map to **`None` / `fill`** instead of wrapping from the end |
-| combinatorics | `pairs`, `pair_count`, `pair_indices`, `triplets`, `triplet_count`, `combinations`, `cartesian`, `cartesian_count`, `disjoint_pair_of_pairs` | `ak.combinations(..., 2/3/k)`, `ak.cartesian`; `combinations(offsets, 0)` emits one empty tuple per event (`itertools.combinations`, where Awkward raises `ValueError`); `disjoint_pair_of_pairs` yields all 3·C(*n*, 4) non-overlapping 4-body pairings (`H → ZZ → 4ℓ`, `HH → 4b`) |
+| ordering & gathering | `argsort_asc`, `argsort_desc`, `sort_asc`, `sort_desc`, `permute`, `take_indices`, `take_values`, `take_values_or`, `take_one` | stable sorts place **`NaN` first** in both directions (Awkward 2.12; NumPy puts `NaN` last); negative indices (NanoAOD `-1` sentinels) map to **`None` / `fill`** instead of wrapping from the end |
+| combinatorics | `pairs`, `pair_count`, `triplets`, `triplet_count`, `combinations`, `cartesian`, `cartesian_count`, `disjoint_pair_of_pairs` | `ak.combinations(..., 2/3/k)`, `ak.cartesian`; `pairs` returns a symmetric `Pairs` table; `combinations(offsets, 0)` emits one empty tuple per event (`itertools.combinations`, where Awkward raises `ValueError`); `disjoint_pair_of_pairs` yields all 3·C(*n*, 4) non-overlapping 4-body pairings (`H → ZZ → 4ℓ`, `HH → 4b`) |
 | `GenPart` genealogy | `distinct_parent`, `has_ancestor`, `children` | cycle-guarded native Rust equivalents of Coffea's Numba `GenParticle.distinctParent` / `children` |
 
 ```rust
 use hep_columns::lists::{
-    distinct_parent, extreme_at, join, order, pair_count, pairs, take, take_values_or, triplets,
+    argsort_desc, distinct_parent, join, pair_count, pairs, take_indices, take_values_or, triplets,
 };
+use hep_columns::reduce::argmax;
 
 let offsets = [0, 3, 3, 5];
 let pt = [65.0, 22.0, 41.0, 120.0, 35.0];
-assert_eq!(extreme_at(&offsets, &pt, true), [Some(0), None, Some(0)]);
-assert_eq!(order(&offsets, &pt, true).values, [0, 2, 1, 0, 1]);
+assert_eq!(argmax(&offsets, &pt), [Some(0), None, Some(0)]);
+assert_eq!(argsort_desc(&offsets, &pt).local_indices, [0, 2, 1, 0, 1]);
 
 // NanoAOD -1 sentinels map safely to None (or a fill value) instead of wrapping from the end.
-assert_eq!(take(&offsets, &[0, 2, 2, 3], &[2, -1, 1]).values, [Some(2), None, Some(4)]);
+assert_eq!(take_indices(&offsets, &[0, 2, 2, 3], &[2_i16, -1, 1]).values, [Some(2), None, Some(4)]);
 let btag = take_values_or(&offsets, &pt, &[0, 2, 2, 3], &[2_i16, -1, 1], -1.0);
 assert_eq!(btag.values, [41.0, -1.0, 35.0]);
 
 let joined = join(&[(&offsets[..], &pt[..]), (&[0, 0, 1, 1], &[30.0])]).unwrap();
 assert_eq!(joined.offsets, [0, 3, 4, 6]);
 assert_eq!(pair_count(&offsets), 4);
-assert_eq!(pairs(&offsets).0.offsets, [0, 3, 3, 4]);
+let p = pairs(&offsets);
+assert_eq!(p.offsets, [0, 3, 3, 4]);
+assert_eq!((&p.first[..], &p.second[..]), (&[0, 0, 1, 3][..], &[1, 2, 2, 4][..]));
 assert_eq!(triplets(&offsets).len(), 1);
 
 // GenPart copy chain: proton(2212) -> top(6) -> top(6) -> W(24)
@@ -160,11 +167,12 @@ Every per-event reduction accepts `&[f32]`/`&[f64]` (widening to `f64`) or whole
 | `cumsum`, `diff`, `isin` | flat NumPy-compatible prefix sum, first differences, and set membership (`NaN` always `false`) |
 
 ```rust
-use hep_columns::reduce::{cumsum, diff, isin, mean, min, nan_min, sum, var};
+use hep_columns::reduce::{argmax, cumsum, diff, isin, mean, min, nan_min, sum, var};
 
 let offsets = [0, 3, 3, 5];
 let vals = [10.0_f64, 20.0, 30.0, f64::NAN, 5.0];
 assert_eq!(sum(&offsets, &vals)[0], 60.0);
+assert_eq!(argmax(&offsets, &vals), [Some(2), None, Some(0)]);
 assert!(min(&offsets, &vals)[2].unwrap().is_nan());
 assert_eq!(nan_min(&offsets, &vals), [Some(10.0), None, Some(5.0)]);
 assert_eq!(mean(&offsets, &vals)[0], Some(20.0));
@@ -181,7 +189,7 @@ No *O*(|*A*| · |*B*|) distance table is ever allocated: every kernel streams ca
 | item | purpose |
 |---|---|
 | `Match { index, delta_r }` | event-local index into target list and its Δ*R* separation |
-| `ranked_by_distance`, `ranked`, `nearest`, `farthest` | *k*-th nearest/farthest match (`NaN` distances skipped, ties keep smaller target index); `ranked_by_distance` preserves v0.1.4's `Vec<Option<(usize, f64)>>` |
+| `nearest`, `farthest`, `ranked_nearest`, `ranked_farthest` | nearest, farthest, and *k*-th nearest/farthest match as `Jagged<Option<Match>>` (`NaN` distances skipped, ties keep smaller target index) |
 | `nearest_within` | nearest match with `delta_r <= max_dr` (returns `None` for the whole `Option<Match>` when exceeded, unlike coffea's unmasked metric) |
 | `none_within_dr`, `any_within_dr`, `count_within_dr`, `min_dr` | early-exit overlap removal (`ak.all(a.metric_table(b) > d, axis=2)`), proximity mask, neighbor count, minimum Δ*R* |
 | `nearest_self` | nearest *other* object *j* ≠ *i* within the same collection (safe even at Δ*R* = 0) |
@@ -189,7 +197,9 @@ No *O*(|*A*| · |*B*|) distance table is ever allocated: every kernel streams ca
 | `Directions<'a, F>` | zero-copy `(offsets, eta, phi)` view (`new`, `try_new`, `events`, `len`, `is_empty`, `offsets`, `eta`, `phi`, `delta_phi_to_event`, `delta_r_to_event`, plus all matching/overlap methods above) |
 
 ```rust
-use hep_columns::tables::{match_unique, none_within_dr, ranked_by_distance, Directions};
+use hep_columns::tables::{
+    match_unique, nearest, none_within_dr, ranked_farthest, ranked_nearest, Directions,
+};
 
 let jets = Directions::new(&[0, 3], &[0.5, -2.1, 1.2], &[0.1, 2.9, -1.0]);
 let muons = Directions::new(&[0, 1], &[0.4], &[0.2]);
@@ -198,8 +208,11 @@ let muons = Directions::new(&[0, 1], &[0.4], &[0.2]);
 assert_eq!(jets.none_within_dr(muons, 0.4).values, [false, true, true]);
 assert_eq!(none_within_dr(&[0, 3], &[0.5, -2.1, 1.2], &[0.1, 2.9, -1.0], &[0, 1], &[0.4], &[0.2], 0.4).values, [false, true, true]);
 
-let nearest = ranked_by_distance(&[0, 1], &[0.4], &[0.2], &[0, 3], &[0.5, -2.1, 1.2], &[0.1, 2.9, -1.0], 0, false);
-assert_eq!(nearest[0].unwrap().0, 0);
+let close = nearest(&[0, 1], &[0.4], &[0.2], &[0, 3], &[0.5, -2.1, 1.2], &[0.1, 2.9, -1.0]);
+assert_eq!(close.values[0].unwrap().index, 0);
+assert_eq!(ranked_nearest(&[0, 1], &[0.4], &[0.2], &[0, 3], &[0.5, -2.1, 1.2], &[0.1, 2.9, -1.0], 1).values[0].unwrap().index, 2);
+assert_eq!(ranked_farthest(&[0, 1], &[0.4], &[0.2], &[0, 3], &[0.5, -2.1, 1.2], &[0.1, 2.9, -1.0], 0).values[0].unwrap().index, 1);
+assert_eq!(muons.ranked_nearest(jets, 1).values[0].unwrap().index, 2);
 assert_eq!(match_unique(&[0, 1], &[0.4], &[0.2], &[0, 3], &[0.5, -2.1, 1.2], &[0.1, 2.9, -1.0], 0.4).values[0].unwrap().index, 0);
 ```
 
@@ -207,8 +220,7 @@ assert_eq!(match_unique(&[0, 1], &[0.4], &[0.2], &[0, 3], &[0.5, -2.1, 1.2], &[0
 
 Scalar and slice operations work on any `BitInt` (`u8`–`u64`, `i8`–`i64`) at native NanoAOD memory width without widening:
 
-- Preserved v0.1.4 `i64` scalars: `bit_and`, `shift_right` (runtime `unsigned` flag).
-- Generic scalars: `bit_or`, `bit_xor`, `bit_not`, `shift_left`, `shift_right_typed` (arithmetic for signed, logical for unsigned; overshifts clamp deterministically), `has_bit`, `has_all_bits`, `has_any_bits`, `extract_bits` (zero-extends raw bits so signed NanoAOD bitmaps unpack cleanly), and `popcount(u64)` (unambiguous bit count, avoiding NumPy 2.5's `abs(x)` behavior on signed negative integers).
+- Generic scalars: `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left`, `shift_right` (arithmetic for signed `BitInt`, logical for unsigned `BitInt`; overshifts clamp deterministically), `has_bit`, `has_all_bits`, `has_any_bits`, `extract_bits` (zero-extends raw bits so signed NanoAOD bitmaps unpack cleanly), and `popcount(u64)` (unambiguous bit count, avoiding NumPy 2.5's `abs(x)` behavior on signed negative integers).
 - Native-width slices: `bit_and_slice`, `bit_or_slice`, `bit_xor_slice`, `bit_not_slice`, `shift_left_slice`, `shift_right_slice`, `has_bit_slice`, `has_all_bits_slice`, `has_any_bits_slice`, `extract_bits_slice`.
 
 ```rust
@@ -217,8 +229,11 @@ use hep_columns::bits::{
 };
 
 // NanoAOD Jet_jetId (u8): bit 1 is Tight ID; Electron_vidNestedWPBitmap packs 10 x 3-bit cuts.
-assert_eq!(bit_and(11, 2), 2);
-assert_eq!(shift_right(-1, 63, true), 1);
+assert_eq!(bit_and(11_i64, 2), 2);
+assert_eq!(bit_and(0b110_u8, 0b010), 0b010);
+assert_eq!(shift_right(11_i64, 1), 5);
+assert_eq!(shift_right(-8_i64, 1), -4);
+assert_eq!(shift_right(u64::MAX, 63), 1);
 assert_eq!(has_bit_slice(&[0_u8, 2, 6], 1), [false, true, true]);
 assert!(has_all_bits((1_i16 << 8) | (1 << 13) | 1, (1 << 8) | (1 << 13)));
 assert_eq!(extract_bits((0b101_i32 << 21) | 0b011, 21, 3), 0b101);

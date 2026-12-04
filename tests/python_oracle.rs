@@ -19,21 +19,20 @@ use hep_columns::bits::{bit_and, shift_right};
 use hep_columns::hist::{searchsorted_left, searchsorted_right};
 use hep_columns::lists::{
     argsort_asc, argsort_desc, cartesian, children, clip_slice, combinations, concat_events,
-    disjoint_pair_of_pairs, distinct_parent, extreme_at, has_ancestor, join, order, pair_count,
-    pairs, take, take_one, take_values, take_values_or, triplets,
+    disjoint_pair_of_pairs, distinct_parent, has_ancestor, join, pair_count, pairs, take_indices,
+    take_one, take_values, take_values_or, triplets,
 };
 use hep_columns::reduce::{
     argmax, argmin, max, mean, min, nan_argmax, nan_argmin, nan_max, nan_min, ptp, std, var,
 };
 use hep_columns::tables::{
     any_within_dr, count_within_dr, match_unique, min_dr, nearest, nearest_self, nearest_within,
-    none_within_dr, ranked_by_distance, Match,
+    none_within_dr, ranked_farthest, ranked_nearest, Match,
 };
 use hep_columns::vectors::{
     cross_pair_masses, ht, mass_per_event, mht, pair_mass, pair_masses, pair_sum, sum_per_event,
     transverse_mass, transverse_mass_slice, triplet_masses, Momentum, Particles,
 };
-use hep_columns::{events, members, Jagged};
 
 fn assert_close(got: f64, expected: f64, tol: f64, label: &str) {
     assert!(
@@ -363,23 +362,13 @@ fn oracle_order_argsort_extrema_and_reduce_stats() {
     let off = [0, 5, 5, 7, 8];
     let vals = [3.0, f64::NAN, 1.0, 3.0, -2.0, f64::NAN, 5.0, f64::NAN];
 
-    // order / argsort_asc / argsort_desc: stable, NaN first in BOTH directions (Awkward 2.12.0).
-    let ord_asc = order(&off, &vals, false);
-    let ord_desc = order(&off, &vals, true);
-    assert_eq!(ord_asc.values, [1, 4, 2, 0, 3, 0, 1, 0]);
-    assert_eq!(ord_desc.values, [1, 0, 3, 2, 4, 0, 1, 0]);
-    assert_eq!(argsort_asc(&off, &vals).local_indices, ord_asc.values);
-    assert_eq!(argsort_desc(&off, &vals).local_indices, ord_desc.values);
+    // argsort_asc / argsort_desc: stable, NaN first in BOTH directions (Awkward 2.12.0).
+    let ord_asc = argsort_asc(&off, &vals);
+    let ord_desc = argsort_desc(&off, &vals);
+    assert_eq!(ord_asc.local_indices, [1, 4, 2, 0, 3, 0, 1, 0]);
+    assert_eq!(ord_desc.local_indices, [1, 0, 3, 2, 4, 0, 1, 0]);
 
-    // extreme_at / argmin / argmax match Awkward `ak.argmin` / `ak.argmax` (leading NaN sticky).
-    assert_eq!(
-        extreme_at(&off, &vals, false),
-        [Some(4), None, Some(0), Some(0)]
-    );
-    assert_eq!(
-        extreme_at(&off, &vals, true),
-        [Some(0), None, Some(0), Some(0)]
-    );
+    // argmin / argmax match Awkward `ak.argmin` / `ak.argmax` (leading NaN sticky).
     assert_eq!(argmin(&off, &vals), [Some(4), None, Some(0), Some(0)]);
     assert_eq!(argmax(&off, &vals), [Some(0), None, Some(0), Some(0)]);
 
@@ -448,13 +437,17 @@ fn oracle_order_argsort_extrema_and_reduce_stats() {
 
 #[test]
 fn oracle_take_join_concat_combinatorics_and_genpart() {
-    // take / take_values / take_values_or / take_one
+    // take_indices / take_values / take_values_or / take_one
     let off = [0, 3, 3, 5];
     let vals = [10, 20, 30, 40, 50];
     let pos_off = [0, 3, 4, 6];
     let pos_i64 = [2_i64, -1, 5, 0, 1, 0];
-    let taken = take(&off, &pos_off, &pos_i64);
+    let taken = take_indices(&off, &pos_off, &pos_i64);
     assert_eq!(taken.values, [Some(2), None, None, None, Some(4), Some(3)]);
+    assert_eq!(
+        take_indices(&off, &pos_off, &[2_i16, -1, 5, 0, 1, 0]).values,
+        taken.values
+    );
     let tv = take_values(&off, &vals, &pos_off, &[2_i16, -1, 5, 0, 1, 0]);
     assert_eq!(tv.values, [Some(30), None, None, None, Some(50), Some(40)]);
     let tvor = take_values_or(&off, &vals, &pos_off, &[2_i16, -1, 5, 0, 1, 0], -99);
@@ -479,10 +472,10 @@ fn oracle_take_join_concat_combinatorics_and_genpart() {
 
     // pairs / triplets / combinations(4) / cartesian / disjoint_pair_of_pairs
     let c_off = [0, 5, 8, 12]; // event lengths: 5, 3, 4
-    let (p_first, p_second) = pairs(&c_off);
-    assert_eq!(p_first.offsets, [0, 10, 13, 19]);
-    assert_eq!(p_first.values.len(), pair_count(&c_off));
-    assert_eq!(p_second.len(), 19);
+    let p = pairs(&c_off);
+    assert_eq!(p.offsets, [0, 10, 13, 19]);
+    assert_eq!(p.first.len(), pair_count(&c_off));
+    assert_eq!(p.second.len(), 19);
 
     let t = triplets(&c_off);
     assert_eq!(t.offsets, [0, 10, 11, 15]);
@@ -591,6 +584,26 @@ fn oracle_tables_matching_and_overlap() {
         assert_eq!(m.index, exp_idx[i]);
         assert_close(m.delta_r, exp_dr[i], 1e-14, &format!("nearest[{i}]"));
     }
+    assert_eq!(
+        ranked_nearest(&a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, 0),
+        nr
+    );
+    let rn1 = ranked_nearest(&a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, 1);
+    assert_eq!(
+        rn1.values
+            .iter()
+            .map(|m| m.map(|x| x.index))
+            .collect::<Vec<_>>(),
+        [Some(2), Some(2), Some(0), None]
+    );
+    let rf0 = ranked_farthest(&a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, 0);
+    assert_eq!(
+        rf0.values
+            .iter()
+            .map(|m| m.map(|x| x.index))
+            .collect::<Vec<_>>(),
+        [Some(1), Some(0), Some(1), Some(0)]
+    );
 
     let nw = nearest_within(&a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, 0.4);
     assert!(nw.values[0].is_some());
@@ -813,110 +826,206 @@ fn oracle_analysis_packed_selection_weights_and_lumi_mask() {
 }
 
 #[test]
-fn rowver_v014_compatibility() {
-    // Every exact v0.1.4 call shape used by `rowver` must continue to compile and pass
-    // without type annotations or signature adjustments.
+fn v1_0_prelude_and_stability_contract() {
+    use hep_columns::prelude::*;
 
-    // Top-level layout helpers & Jagged
-    let offsets = [0usize, 3, 3, 5];
+    // 1. Prelude re-exports: layout helpers, views, plans, kinematics, directions, analysis types.
+    let offsets = counts_to_offsets(&[3_u32, 0, 2]);
     let pt = [65.0_f64, 22.0, 41.0, 120.0, 35.0];
     let eta = [0.5_f64, -1.0, 0.2, 0.8, -0.4];
     let phi = [0.3_f64, 2.0, -1.5, 0.1, -2.8];
     let mass = [2.0_f64, 1.0, 3.0, 4.0, 2.5];
 
     assert_eq!(events(&offsets), 3);
+    assert_eq!(counts(&offsets), [3, 0, 2]);
     assert_eq!(members(&offsets, 0), 0..3);
     assert_eq!(members(&offsets, 1), 3..3);
-    let _jagged: Jagged<f64> = Jagged {
-        offsets: offsets.to_vec(),
-        values: pt.to_vec(),
-    };
 
-    // angles::{delta_phi, delta_r}
-    let _dp: f64 = delta_phi(3.0, -3.0);
-    let _dr: f64 = delta_r(0.5, 0.1, 0.4, 0.2);
+    let view: JaggedSlice<'_, f64> = JaggedSlice::new(&offsets, &pt);
+    let sel: Selection =
+        hep_columns::lists::select_mask(&offsets, &[true, false, true, true, false]);
+    let filtered: Jagged<f64> = view.apply(&sel);
+    assert_eq!(filtered.offsets, [0, 2, 2, 3]);
+    assert_eq!(filtered.values, [65.0, 41.0, 120.0]);
 
-    // bits::{bit_and, shift_right}
+    let ord: Order = view.argsort_desc();
+    assert_eq!(ord.local_indices, [0, 2, 1, 0, 1]);
+
+    let particles: Particles<'_, f64> = Particles::new(&offsets, &pt, &eta, &phi, Some(&mass));
+    let owned: OwnedParticles<f64> = particles.apply(&sel);
+    assert_eq!(owned.len(), 3);
+    let _t: Transverse = Transverse::from_pt_phi(40.0, 0.0);
+    let _p_triplets: Triplets = particles.triplets();
+    let _p_cart: CartesianPairs = particles.cartesian(owned.as_view());
+
+    fn assert_traits<F: Float, I: IndexValue, B: BitInt>() {}
+    assert_traits::<f32, i16, u8>();
+    assert_traits::<f64, Option<usize>, i64>();
+
+    let mut ps = PackedSelection::new(2);
+    ps.add("ok", &[true, false]);
+    let cf: Vec<CutflowStep> = ps.cutflow(&["ok"], None);
+    assert_eq!(cf.len(), 2);
+    let mut w = Weights::new(2);
+    w.add_nominal("gen", &[1.0, 2.0]);
+    let stats: WeightStats = w.stats(None);
+    assert_eq!(stats.count, 2);
+    let lumi = LumiMask::from_ranges(&[(1, 1, 10)]);
+    assert!(lumi.contains(1, 5));
+
+    // 2. #[non_exhaustive] error enums require wildcard arms downstream.
+    let layout_err: LayoutError = hep_columns::validate_offsets(&[], 0).unwrap_err();
+    match layout_err {
+        LayoutError::EmptyOffsets => {}
+        _ => unreachable!("unexpected LayoutError variant: {layout_err:?}"),
+    }
+
+    #[cfg(feature = "hist")]
+    {
+        let mut h = hep_hist::Histogram::zeros(
+            vec![hep_hist::Axis::regular(2, 0.0, 2.0)],
+            hep_hist::StorageType::Double,
+        )
+        .unwrap();
+        let hist_err: hep_columns::hist::HistFillError =
+            hep_columns::hist::fill_histogram_1d(&mut h, &[0.5, 1.5], Some(&[1.0])).unwrap_err();
+        match hist_err {
+            hep_columns::hist::HistFillError::LengthMismatch {
+                expected: 2,
+                actual: 1,
+            } => {}
+            _ => unreachable!("unexpected HistFillError variant: {hist_err:?}"),
+        }
+    }
+
+    #[cfg(feature = "root")]
+    {
+        let flat_val = hep_root::Values {
+            kind: hep_root::columns::Kind::F32,
+            bytes: vec![0; 4],
+            counts: None,
+        };
+        let root_err: hep_columns::root::RootColumnError =
+            hep_columns::root::offsets(&flat_val).unwrap_err();
+        match root_err {
+            hep_columns::root::RootColumnError::ExpectedJagged => {}
+            _ => unreachable!("unexpected RootColumnError variant: {root_err:?}"),
+        }
+    }
+
+    // 3. bits::{bit_and, shift_right} across signed and unsigned BitInt widths.
+    assert_eq!(bit_and(0b1011_u8, 0b0110_u8), 0b0010_u8);
+    assert_eq!(bit_and(0b1011_u16, 0b0110_u16), 0b0010_u16);
+    assert_eq!(bit_and(0b1011_u32, 0b0110_u32), 0b0010_u32);
+    assert_eq!(bit_and(0b1011_u64, 0b0110_u64), 0b0010_u64);
+    assert_eq!(bit_and(-1_i8, 0x0f_i8), 0x0f_i8);
+    assert_eq!(bit_and(-1_i16, 0x00ff_i16), 0x00ff_i16);
+    assert_eq!(bit_and(-1_i32, 0x00ff_i32), 0x00ff_i32);
     assert_eq!(bit_and(11_i64, 2_i64), 2_i64);
-    assert_eq!(shift_right(11_i64, 1_u32, false), 5_i64);
-    assert_eq!(shift_right(-1_i64, 63_u32, true), 1_i64);
 
-    // lists::{extreme_at, order, take, join, pairs, pair_count}
-    let ext_f: Vec<Option<usize>> = extreme_at(&offsets, &pt, true);
-    assert_eq!(ext_f, [Some(0), None, Some(0)]);
-    let ints = [3_i64, 1, 2, 5, 4];
-    let ext_i: Vec<Option<usize>> = extreme_at(&offsets, &ints, false);
-    assert_eq!(ext_i, [Some(1), None, Some(1)]);
+    assert_eq!(shift_right(0x80_u8, 7), 1_u8);
+    assert_eq!(shift_right(0xff_u8, 8), 0_u8);
+    assert_eq!(shift_right(0x8000_u16, 15), 1_u16);
+    assert_eq!(shift_right(u32::MAX, 31), 1_u32);
+    assert_eq!(shift_right(u64::MAX, 63), 1_u64);
+    assert_eq!(shift_right(u64::MAX, 64), 0_u64);
+    assert_eq!(shift_right(-8_i8, 1), -4_i8);
+    assert_eq!(shift_right(-1_i8, 8), -1_i8);
+    assert_eq!(shift_right(-8_i16, 1), -4_i16);
+    assert_eq!(shift_right(-8_i32, 1), -4_i32);
+    assert_eq!(shift_right(11_i64, 1), 5_i64);
+    assert_eq!(shift_right(-1_i64, 70), -1_i64);
 
-    let ord_f: Jagged<usize> = order(&offsets, &pt, true);
-    assert_eq!(ord_f.values, [0, 2, 1, 0, 1]);
-    let ord_i: Jagged<usize> = order(&offsets, &ints, false);
-    assert_eq!(ord_i.values, [1, 2, 0, 1, 0]);
+    // 4. lists::{pairs, take_indices} with typed Pairs and generic IndexValue + offsets[0] > 0.
+    let p: Pairs = pairs(&offsets);
+    assert_eq!(p.offsets, [0, 3, 3, 4]);
+    assert_eq!(p.first, [0, 0, 1, 3]);
+    assert_eq!(p.second, [1, 2, 2, 4]);
+    assert_eq!(p.len(), pair_count(&offsets));
 
-    let taken: Jagged<Option<usize>> = take(&offsets, &[0, 2, 2, 3], &[2_i64, -1, 1]);
-    assert_eq!(taken.values, [Some(2), None, Some(4)]);
-
-    let joined_f: Option<Jagged<f64>> = join(&[(&offsets[..], &pt[..]), (&[0, 0, 1, 1], &[30.0])]);
-    assert_eq!(joined_f.unwrap().offsets, [0, 3, 4, 6]);
-    let joined_i: Option<Jagged<i64>> = join(&[(&offsets[..], &ints[..]), (&[0, 1, 1, 1], &[9])]);
-    assert_eq!(joined_i.unwrap().offsets, [0, 4, 4, 6]);
-
-    let pcount: usize = pair_count(&offsets);
-    assert_eq!(pcount, 4);
-    let (first, second): (Jagged<usize>, Vec<usize>) = pairs(&offsets);
-    assert_eq!(first.offsets, [0, 3, 3, 4]);
-    assert_eq!(first.values.len(), 4);
-    assert_eq!(second.len(), 4);
-
-    // tables::ranked_by_distance
-    let found: Vec<Option<(usize, f64)>> = ranked_by_distance(
-        &offsets,
-        &eta,
-        &phi,
-        &[0, 1, 1, 2],
-        &[0.4, 0.7],
-        &[0.2, 0.0],
-        0,
-        false,
+    assert_eq!(
+        take_indices(&offsets, &[0, 2, 2, 3], &[2_i16, -1, 1]).values,
+        [Some(2), None, Some(4)]
     );
-    assert_eq!(found.len(), 5);
-    assert_eq!(found[0].unwrap().0, 0);
+    assert_eq!(
+        take_indices(&offsets, &[0, 2, 2, 3], &[2_i32, -1, 1]).values,
+        [Some(2), None, Some(4)]
+    );
+    assert_eq!(
+        take_indices(&offsets, &[0, 2, 2, 3], &[2_i64, -1, 1]).values,
+        [Some(2), None, Some(4)]
+    );
+    assert_eq!(
+        take_indices(&offsets, &[0, 2, 2, 3], &[2_usize, 99, 1]).values,
+        [Some(2), None, Some(4)]
+    );
+    assert_eq!(
+        take_indices(&offsets, &[0, 2, 2, 3], &[Some(2), None, Some(1)]).values,
+        [Some(2), None, Some(4)]
+    );
+    let sliced_take = take_indices(&[2, 5, 6], &[1, 3, 4], &[99_i16, 2, -1, 0]);
+    assert_eq!(sliced_take.offsets, [0, 2, 3]);
+    assert_eq!(sliced_take.values, [Some(4), None, Some(5)]);
 
-    // vectors::{Momentum, sum_per_event, pair_sum, mass_per_event, pair_mass}
-    // Note `rowver` passes `Momentum::{mass, pt, eta, phi, rapidity}` as `fn(Momentum) -> f64`.
-    let extractors: [fn(Momentum) -> f64; 5] = [
-        Momentum::mass,
-        Momentum::pt,
-        Momentum::eta,
-        Momentum::phi,
-        Momentum::rapidity,
-    ];
-    let m0 = Momentum::from_detector(10.0, 0.5, 0.3, 2.0);
-    let m1 = Momentum::from_detector(20.0, -1.0, 2.0, 1.0);
-    let msum = m0.plus(m1);
-    for f in extractors {
-        assert!(f(msum).is_finite());
-    }
+    // 5. tables::{ranked_nearest, ranked_farthest} (free functions and Directions methods).
+    let b_off = [0, 2, 2, 4];
+    let b_eta = [0.4, -0.9, 0.7, -0.3];
+    let b_phi = [0.2, 2.1, 0.0, -2.9];
+    let rn0: Jagged<Option<Match>> =
+        ranked_nearest(&offsets, &eta, &phi, &b_off, &b_eta, &b_phi, 0);
+    let rn1: Jagged<Option<Match>> =
+        ranked_nearest(&offsets, &eta, &phi, &b_off, &b_eta, &b_phi, 1);
+    let rf0: Jagged<Option<Match>> =
+        ranked_farthest(&offsets, &eta, &phi, &b_off, &b_eta, &b_phi, 0);
+    assert_eq!(rn0.offsets, [0, 3, 3, 5]);
+    assert_eq!(rn0.values[0].unwrap().index, 0);
+    assert_eq!(rn1.values[0].unwrap().index, 1);
+    assert_eq!(rf0.values[0].unwrap().index, 1);
 
-    let sums: Vec<Momentum> = sum_per_event(&offsets, &pt, &eta, &phi, Some(&mass)).collect();
-    assert_eq!(sums.len(), 3);
-    let sums_massless: Vec<Momentum> = sum_per_event(&offsets, &pt, &eta, &phi, None).collect();
-    assert_eq!(sums_massless.len(), 3);
+    let dirs_a = Directions::new(&offsets, &eta, &phi);
+    let dirs_b = Directions::new(&b_off, &b_eta, &b_phi);
+    assert_eq!(dirs_a.ranked_nearest(dirs_b, 0), rn0);
+    assert_eq!(dirs_a.ranked_nearest(dirs_b, 1), rn1);
+    assert_eq!(dirs_a.ranked_farthest(dirs_b, 0), rf0);
 
+    // Pair kinematics via Pairs fields match fused pair_masses bit-for-bit.
     let psums: Vec<Momentum> =
-        pair_sum(&first.values, &second, &pt, &eta, &phi, Some(&mass)).collect();
-    assert_eq!(psums.len(), 4);
-    let psums_massless: Vec<Momentum> =
-        pair_sum(&first.values, &second, &pt, &eta, &phi, None).collect();
-    assert_eq!(psums_massless.len(), 4);
-
-    let mpe: Vec<f64> = mass_per_event(&offsets, &pt, &eta, &phi, Some(&mass));
-    assert_eq!(mpe.len(), 3);
-    assert_eq!(mpe[1], 0.0);
-
-    let pm: Vec<f64> = pair_mass(&first.values, &second, &pt, &eta, &phi, Some(&mass));
-    assert_eq!(pm.len(), 4);
-    for (a, b) in pm.iter().zip(psums.iter().copied().map(Momentum::mass)) {
-        assert_eq!(a.to_bits(), b.to_bits());
+        pair_sum(&p.first, &p.second, &pt, &eta, &phi, Some(&mass)).collect();
+    let pm = pair_mass(&p.first, &p.second, &pt, &eta, &phi, Some(&mass));
+    let pm_fused = pair_masses(&offsets, &pt, &eta, &phi, Some(&mass));
+    for i in 0..p.len() {
+        assert_eq!(pm[i].to_bits(), psums[i].mass().to_bits());
+        assert_eq!(pm_fused.values[i].to_bits(), pm[i].to_bits());
     }
+
+    // 6. Pinned 0-ULP cross-platform bit constants (vendored IEEE-754 libm 0.2.16 guarantee).
+    // Canonical dijet mass pinned since v0.1.4 (macOS system libm gives 0x405fa98e1ff1ceef).
+    let pinned_m = mass_per_event(
+        &[0, 2],
+        &[40.0, 27.9],
+        &[0.62, -1.89],
+        &[0.3, -2.6],
+        Some(&[4.1, 0.0]),
+    );
+    assert_eq!(pinned_m[0].to_bits(), 0x405f_a98e_1ff1_cef1);
+
+    // Pinned delta_phi, delta_r, Momentum::from_detector (cosh/sinh/sincos),
+    // mass/eta/phi/rapidity (asinh/atan2/log), and transverse_mass (cos) bits.
+    assert_eq!(delta_phi(3.1, -3.1).to_bits(), 0xbfb5_4ba1_ddd8_1300);
+    assert_eq!(delta_r(0.5, 0.1, 0.4, 0.2).to_bits(), 0x3fc2_1a18_51ff_630b);
+    let p_a = Momentum::from_detector(35.4, 1.25, 0.73, 4.18);
+    let p_b = Momentum::from_detector(22.7, -0.85, -2.41, 0.105658);
+    let p_ab = p_a + p_b;
+    assert_eq!(p_a.e.to_bits(), 0x4050_bec4_c9b9_3f0e);
+    assert_eq!(p_a.px.to_bits(), 0x403a_6111_8977_3843);
+    assert_eq!(p_a.py.to_bits(), 0x4037_9b70_7b39_7c85);
+    assert_eq!(p_a.pz.to_bits(), 0x404c_5a9d_a0ea_edc9);
+    assert_eq!(p_ab.mass().to_bits(), 0x4056_c45f_7881_06f6);
+    assert_eq!(p_ab.eta().to_bits(), 0x3ffb_d07a_8676_2434);
+    assert_eq!(p_ab.phi().to_bits(), 0x3fe7_44d7_0161_992d);
+    assert_eq!(p_ab.rapidity().to_bits(), 0x3fd7_cf97_2951_6647);
+    assert_eq!(
+        transverse_mass(40.0, 0.3, 55.0, -2.5).to_bits(),
+        0x4057_1c60_51d0_7158
+    );
 }

@@ -25,6 +25,28 @@ pub mod root;
 pub mod tables;
 pub mod vectors;
 
+/// Convenient re-exports of the core layout helpers, traits, views, plans, kinematics,
+/// matching types, and analysis bookkeeping structs.
+///
+/// ```
+/// use hep_columns::prelude::*;
+///
+/// let offsets = counts_to_offsets(&[2u32, 0, 1]);
+/// let pt = [45.0_f32, 30.0, 60.0];
+/// let view = JaggedSlice::new(&offsets, &pt);
+/// assert_eq!(view.counts(), [2, 0, 1]);
+/// assert_eq!(view.sum(), [75.0, 0.0, 60.0]);
+/// ```
+pub mod prelude {
+    pub use crate::analysis::{CutflowStep, LumiMask, PackedSelection, WeightStats, Weights};
+    pub use crate::tables::{Directions, Match};
+    pub use crate::vectors::{Momentum, OwnedParticles, Particles, Transverse};
+    pub use crate::{
+        counts, counts_to_offsets, events, members, BitInt, CartesianPairs, Float, IndexValue,
+        Jagged, JaggedSlice, LayoutError, Order, Pairs, Selection, Triplets,
+    };
+}
+
 use std::fmt;
 use std::ops::{Index, Range};
 
@@ -317,6 +339,7 @@ impl_bit_int_unsigned!(u8, u16, u32, u64);
 impl_bit_int_signed!((i8, u8), (i16, u16), (i32, u32), (i64, u64));
 
 /// Error returned when jagged offsets or column lengths violate layout invariants.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutError {
     /// The `offsets` slice is empty; it must contain at least one entry (`events + 1`).

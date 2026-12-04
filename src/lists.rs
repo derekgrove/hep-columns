@@ -165,7 +165,7 @@ fn comb_k_u128(n: usize, k: usize) -> Option<u128> {
 }
 
 // ============================================================================
-// Core v0.1.4 primitives (source-compatible, bug-fixed & optimized at 0 ULP)
+// Core internal helpers, indexing, joining, and pairing
 // ============================================================================
 
 /// For each event, the position within its list of the least member (or the greatest),
@@ -177,7 +177,7 @@ fn comb_k_u128(n: usize, k: usize) -> Option<u128> {
 ///
 /// Reproduces `ak.argmin(x, axis=1)` and `ak.argmax(x, axis=1)`.
 /// <https://awkward-array.org/doc/main/reference/generated/ak.argmin.html>
-pub fn extreme_at<T: PartialOrd + Copy>(
+pub(crate) fn extreme_at<T: PartialOrd + Copy>(
     offsets: &[usize],
     values: &[T],
     greatest: bool,
@@ -234,7 +234,7 @@ pub fn extreme_at<T: PartialOrd + Copy>(
 /// opposite boolean polarity: `descending = true` corresponds to `ascending = False`).
 /// Unlike NumPy 2.5 (`NaN` last), `NaN` is placed first in both directions to match Awkward.
 /// <https://awkward-array.org/doc/main/reference/generated/ak.argsort.html>
-pub fn order<T: PartialOrd + Copy>(
+pub(crate) fn order<T: PartialOrd + Copy>(
     offsets: &[usize],
     values: &[T],
     descending: bool,
@@ -284,11 +284,14 @@ pub fn order<T: PartialOrd + Copy>(
     }
 }
 
-/// For each event, the member at each of a list of positions, as a global position into
-/// `values`; `None` where a position is negative or past the end of that event's list.
+/// For each event, resolves each event-local position in `positions` to a global position
+/// into the target collection's flat values slice; returns `None` where a position is
+/// negative, `None`, or past the end of that event's list.
 ///
-/// Supports sliced `ListOffsetArray`s with `offsets[0] > 0` or `position_offsets[0] > 0`,
-/// and always returns normalized `offsets` starting at `0` (`vec![0]` for empty `&[]`).
+/// Accepts native NanoAOD index slices (`i16`, `i32`, `i64`, `usize`, `Option<usize>`, etc.)
+/// via [`IndexValue`]. Supports sliced `ListOffsetArray`s with `offsets[0] > 0` or
+/// `position_offsets[0] > 0`, and always returns normalized `offsets` starting at `0`
+/// (`vec![0]` for empty `&[]`).
 ///
 /// Reproduces `x[index]` with a jagged `index` for positions that exist. Awkward counts a
 /// negative position from the end of the list; here it means "no member", so that the `-1`
@@ -299,23 +302,23 @@ pub fn order<T: PartialOrd + Copy>(
 ///
 /// Panics if `events(offsets) != events(position_offsets)`, if either offset slice is
 /// non-monotonic, or if `position_offsets` exceeds `positions.len()`.
-pub fn take(
+pub fn take_indices<I: IndexValue>(
     offsets: &[usize],
     position_offsets: &[usize],
-    positions: &[i64],
+    positions: &[I],
 ) -> Jagged<Option<usize>> {
     assert_eq!(
         events(offsets),
         events(position_offsets),
-        "lists::take: event count mismatch ({} vs {})",
+        "lists::take_indices: event count mismatch ({} vs {})",
         events(offsets),
         events(position_offsets)
     );
-    check_monotonic(offsets, "lists::take (offsets)");
+    check_monotonic(offsets, "lists::take_indices (offsets)");
     check_offsets(
         position_offsets,
         positions.len(),
-        "lists::take (position_offsets)",
+        "lists::take_indices (position_offsets)",
     );
     let out_offsets = normalize_offsets(position_offsets);
     let total = *out_offsets.last().unwrap_or(&0);
@@ -325,8 +328,11 @@ pub fn take(
         let list_len = list.len();
         let list_start = list.start;
         for &raw in &positions[members(position_offsets, event)] {
-            let wanted = usize::try_from(raw).ok();
-            out.push(wanted.filter(|&p| p < list_len).map(|p| list_start + p));
+            out.push(
+                raw.to_local_index()
+                    .filter(|&p| p < list_len)
+                    .map(|p| list_start + p),
+            );
         }
     }
     Jagged {
@@ -380,27 +386,41 @@ pub fn join<T: Copy>(lists: &[(&[usize], &[T])]) -> Option<Jagged<T>> {
     Some(joined)
 }
 
-/// Every pair of distinct members of each event's list, each pair once, as two global
-/// positions into the values: `(0,1), (0,2), …, (1,2), …`. A list of fewer than two members
-/// has no pairs.
+/// Every unordered pair of distinct members within each event, as a symmetric [`Pairs`] table
+/// of global positions into `values`: `(0, 1), (0, 2), …, (1, 2), …`. A list of fewer than
+/// two members has no pairs.
 ///
-/// Preallocates all output buffers from [`pair_count`]. For a symmetric return type with
-/// filtering helpers, see [`pair_indices`].
+/// Preallocates all buffers from [`pair_count`]. Supports `offsets[0] > 0` (emitting global
+/// positions in `offsets[event]..offsets[event + 1]` and normalized `Pairs::offsets` starting
+/// at `0`).
 ///
-/// Reproduces `ak.combinations(x, 2)`, whose `fields=["a", "b"]` are the two returned lists.
+/// Reproduces `ak.combinations(x, 2)` in lexicographic Awkward order.
 /// <https://awkward-array.org/doc/main/reference/generated/ak.combinations.html>
-pub fn pairs(offsets: &[usize]) -> (Jagged<usize>, Vec<usize>) {
-    let table = pair_indices(offsets);
-    (
-        Jagged {
-            offsets: table.offsets,
-            values: table.first,
-        },
-        table.second,
-    )
+pub fn pairs(offsets: &[usize]) -> Pairs {
+    let total = pair_count(offsets);
+    let n_events = events(offsets);
+    let mut out_offsets = Vec::with_capacity(n_events + 1);
+    let mut first = Vec::with_capacity(total);
+    let mut second = Vec::with_capacity(total);
+    out_offsets.push(0);
+    for event in 0..n_events {
+        let list = members(offsets, event);
+        for a in list.clone() {
+            for b in (a + 1)..list.end {
+                first.push(a);
+                second.push(b);
+            }
+        }
+        out_offsets.push(first.len());
+    }
+    Pairs {
+        offsets: out_offsets,
+        first,
+        second,
+    }
 }
 
-/// How many pairs [`pairs`] / [`pair_indices`] would make, from the offsets alone:
+/// How many pairs [`pairs`] would make, from the offsets alone:
 /// `n * (n - 1) / 2` per event, summed using overflow-safe arithmetic.
 ///
 /// Reproduces `ak.sum(ak.num(ak.combinations(x, 2)))`.
@@ -1131,7 +1151,7 @@ pub fn permute<T: Copy>(offsets: &[usize], values: &[T], order: &Order) -> Jagge
 /// Fused single-pass gather of values at event-local `positions`, returning `None` where a
 /// position is negative, `None`, or past the end of that event's list.
 ///
-/// Eliminates the intermediate `Jagged<Option<usize>>` allocation of [`take`] and directly
+/// Eliminates the intermediate `Jagged<Option<usize>>` allocation of [`take_indices`] and directly
 /// accepts NanoAOD `i16`/`i32`/`i64`/`u8`/`u16`/`u32`/`usize`/`Option<usize>` index slices
 /// via [`IndexValue`]. Supports `offsets[0] > 0` and `pos_offsets[0] > 0`.
 ///
@@ -1231,8 +1251,8 @@ pub fn take_values_or<T: Copy, I: IndexValue>(
 /// Gathers at most one element per event using a per-event local index slice, returning
 /// `None` where the index is negative, `None`, or past the end of that event's list.
 ///
-/// Directly consumes the `Vec<Option<usize>>` output of [`extreme_at`],
-/// [`crate::reduce::argmin`], [`crate::reduce::argmax`], [`crate::reduce::nan_argmin`], and
+/// Directly consumes the `Vec<Option<usize>>` output of [`crate::reduce::argmin`],
+/// [`crate::reduce::argmax`], [`crate::reduce::nan_argmin`], and
 /// [`crate::reduce::nan_argmax`], as well as integer index slices via [`IndexValue`].
 /// Supports `offsets[0] > 0`.
 ///
@@ -1267,39 +1287,6 @@ pub fn take_one<T: Copy, I: IndexValue>(
 // ============================================================================
 // Combinatorics
 // ============================================================================
-
-/// Every unordered pair of distinct members within each event, as a symmetric [`Pairs`] table
-/// of global positions into `values`: `(0, 1), (0, 2), …, (1, 2), …`.
-///
-/// Preallocates all buffers from [`pair_count`]. Supports `offsets[0] > 0` (emitting global
-/// positions in `offsets[event]..offsets[event + 1]` and normalized `Pairs::offsets` starting
-/// at `0`).
-///
-/// Reproduces `ak.combinations(x, 2)` in lexicographic Awkward order.
-/// <https://awkward-array.org/doc/main/reference/generated/ak.combinations.html>
-pub fn pair_indices(offsets: &[usize]) -> Pairs {
-    let total = pair_count(offsets);
-    let n_events = events(offsets);
-    let mut out_offsets = Vec::with_capacity(n_events + 1);
-    let mut first = Vec::with_capacity(total);
-    let mut second = Vec::with_capacity(total);
-    out_offsets.push(0);
-    for event in 0..n_events {
-        let list = members(offsets, event);
-        for a in list.clone() {
-            for b in (a + 1)..list.end {
-                first.push(a);
-                second.push(b);
-            }
-        }
-        out_offsets.push(first.len());
-    }
-    Pairs {
-        offsets: out_offsets,
-        first,
-        second,
-    }
-}
 
 /// How many unordered triplets [`triplets`] would make, from the offsets alone:
 /// `n * (n - 1) * (n - 2) / 6` per event, summed using overflow-safe arithmetic.
@@ -1359,7 +1346,7 @@ pub fn triplets(offsets: &[usize]) -> Triplets {
 /// For `k == 0`, emits one empty combination `vec![]` per event (`C(n, 0) = 1`, matching
 /// Python's `itertools.combinations`; note that Awkward 2.12's `ak.combinations(x, 0)` raises
 /// `ValueError`). For `k >= 1`, reproduces `ak.combinations(x, k)`. For `k == 2` and `k == 3`,
-/// prefer [`pair_indices`] and [`triplets`] to avoid per-tuple `Vec` allocations.
+/// prefer [`pairs`] and [`triplets`] to avoid per-tuple `Vec` allocations.
 ///
 /// Supports `offsets[0] > 0` and returns normalized `offsets` starting at `0`.
 /// <https://awkward-array.org/doc/main/reference/generated/ak.combinations.html>
@@ -1877,9 +1864,9 @@ impl<'a, T> JaggedSlice<'a, T> {
     /// Returns all unordered pairs within each event as a symmetric [`Pairs`] table of global
     /// indices into `self.values()`.
     ///
-    /// Delegates to [`pair_indices`].
+    /// Delegates to [`pairs`].
     pub fn pairs(self) -> Pairs {
-        pair_indices(self.offsets())
+        pairs(self.offsets())
     }
 
     /// Returns all unordered triplets within each event as a [`Triplets`] table of global
@@ -2007,46 +1994,64 @@ mod tests {
 
     #[test]
     fn positions_past_the_end_or_negative_take_nothing() {
-        let taken = take(&[0, 3, 4, 4], &[0, 2, 4, 4], &[2, 0, 0, -1]);
+        let taken = take_indices(&[0, 3, 4, 4], &[0, 2, 4, 4], &[2_i64, 0, 0, -1]);
         assert_eq!(taken.values, [Some(2), Some(0), Some(3), None]);
         assert_eq!(taken.offsets, [0, 2, 4, 4]);
-        assert_eq!(take(&[0, 1], &[0, 1], &[1]).values, [None]);
+        assert_eq!(take_indices(&[0, 1], &[0, 1], &[1_i64]).values, [None]);
 
-        // B1 fix: non-zero offsets[0] on both data and positions.
-        let sliced = take(&[2, 5, 6], &[1, 3, 4], &[99, 2, -1, 0]);
+        // Generic IndexValue support: i16, i32, usize, Option<usize>.
+        assert_eq!(
+            take_indices(&[0, 3, 4, 4], &[0, 2, 4, 4], &[2_i16, 0, 0, -1]).values,
+            [Some(2), Some(0), Some(3), None]
+        );
+        assert_eq!(
+            take_indices(&[0, 3, 4, 4], &[0, 2, 4, 4], &[2_i32, 0, 0, -1]).values,
+            [Some(2), Some(0), Some(3), None]
+        );
+        assert_eq!(
+            take_indices(&[0, 3, 4], &[0, 2, 3], &[2_usize, 5, 0]).values,
+            [Some(2), None, Some(3)]
+        );
+        assert_eq!(
+            take_indices(&[0, 3, 4], &[0, 2, 3], &[Some(2), None, Some(0)]).values,
+            [Some(2), None, Some(3)]
+        );
+
+        // Non-zero offsets[0] on both data and positions.
+        let sliced = take_indices(&[2, 5, 6], &[1, 3, 4], &[99_i16, 2, -1, 0]);
         assert_eq!(sliced.offsets, [0, 2, 3]);
         assert_eq!(sliced.values, [Some(4), None, Some(5)]);
 
-        // B4 fix: empty &[] normalizes to vec![0].
-        let empty = take(&[], &[], &[]);
+        // Empty &[] normalizes to vec![0].
+        let empty = take_indices::<i64>(&[], &[], &[]);
         assert_eq!(empty.offsets, [0]);
         assert!(empty.values.is_empty());
     }
 
     #[test]
     #[should_panic(expected = "event count mismatch")]
-    fn take_rejects_mismatched_event_counts() {
-        let _ = take(&[0, 2, 4], &[0, 1], &[0]);
+    fn take_indices_rejects_mismatched_event_counts() {
+        let _ = take_indices(&[0, 2, 4], &[0, 1], &[0_i64]);
     }
 
     #[test]
     fn every_pair_is_listed_once_in_awkward_order() {
-        let (first, second) = pairs(&[0, 4, 5, 5, 7]);
-        assert_eq!(first.offsets, [0, 6, 6, 6, 7]);
-        assert_eq!(first.values, [0, 0, 0, 1, 1, 2, 5]);
-        assert_eq!(second, [1, 2, 3, 2, 3, 3, 6]);
+        let p = pairs(&[0, 4, 5, 5, 7]);
+        assert_eq!(p.offsets, [0, 6, 6, 6, 7]);
+        assert_eq!(p.first, [0, 0, 0, 1, 1, 2, 5]);
+        assert_eq!(p.second, [1, 2, 3, 2, 3, 3, 6]);
         assert_eq!(pair_count(&[0, 4, 5, 5, 7]), 7);
 
-        // Non-zero base and symmetric pair_indices.
-        let p = pair_indices(&[2, 5, 5, 7]);
-        assert_eq!(p.offsets, [0, 3, 3, 4]);
-        assert_eq!(p.first, [2, 2, 3, 5]);
-        assert_eq!(p.second, [3, 4, 4, 6]);
+        // Non-zero base and empty offsets.
+        let p_sliced = pairs(&[2, 5, 5, 7]);
+        assert_eq!(p_sliced.offsets, [0, 3, 3, 4]);
+        assert_eq!(p_sliced.first, [2, 2, 3, 5]);
+        assert_eq!(p_sliced.second, [3, 4, 4, 6]);
         assert_eq!(pair_count(&[2, 5, 5, 7]), 4);
         assert_eq!(pair_count(&[]), 0);
-        assert_eq!(pair_indices(&[]), Pairs::default());
+        assert_eq!(pairs(&[]), Pairs::default());
 
-        // B7 fix: n = 65_537 would overflow 32-bit n*(n-1) before /2; even-factor-first stays exact.
+        // n = 65_537 would overflow 32-bit n*(n-1) before /2; even-factor-first stays exact.
         assert_eq!(pair_count(&[0, 65_537]), 2_147_516_416);
         assert_eq!(comb2(65_537), 2_147_516_416);
     }
@@ -2443,12 +2448,16 @@ mod tests {
         assert_eq!(broadcast_event::<f64>(&z_off, &[]), Jagged::default());
         assert!(flatten(&z_off, &backing).is_empty());
         assert_eq!(run_lengths(&z_off, &backing), Jagged::default());
-        assert_eq!(pair_indices(&z_off), Pairs::default());
+        assert_eq!(pairs(&z_off), Pairs::default());
         assert_eq!(triplets(&z_off), Triplets::default());
         assert_eq!(cartesian(&z_off, &z_off), CartesianPairs::default());
         assert_eq!(combinations(&z_off, 0), Jagged::default());
         assert_eq!(combinations(&z_off, 2), Jagged::default());
         assert_eq!(disjoint_pair_of_pairs(&z_off), Jagged::default());
+        assert_eq!(
+            take_indices(&z_off, &z_off, &[-1_i16; 5]),
+            Jagged::default()
+        );
         assert_eq!(
             take_values(&z_off, &backing, &z_off, &[-1_i16; 5]),
             Jagged::default()

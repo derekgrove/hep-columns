@@ -658,6 +658,7 @@ pub fn fill_weighted_2d_variable<F: Float>(
 
 /// Error returned when filling a [`hep_hist::Histogram`] fails validation or compatibility checks.
 #[cfg(feature = "hist")]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistFillError {
     /// Histogram axis count did not match the fill function's dimensionality.

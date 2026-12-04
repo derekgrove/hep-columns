@@ -613,22 +613,20 @@ fn ranked_mixed<FA: Float, FB: Float>(
     }
 }
 
-/// For each member of list A, the member of list B in the same event that is `rank`-th
-/// nearest in delta R (`rank == 0` the nearest, `1` the second nearest), or `rank`-th
-/// farthest with `farthest`; as that member's position in B counting from `0`, and the
-/// distance. `None` where B has no such member. Ties keep B's order. A distance that is
-/// `NaN`, from a `NaN` eta or phi on either side, is no distance: that member of B is passed
-/// over.
+/// For each member of list A, the `rank`-th nearest member of list B in the same event
+/// (`rank == 0` is nearest, `1` is second nearest, …), returned as a normalized
+/// [`Jagged<Option<Match>>`].
 ///
-/// Uses branchless [`delta_phi`], register-only scans with lazy tie-safe `sqrt` for
-/// `rank == 0` and `rank == 1` (`0 ULP` identical even on 1-ULP `sqrt` ties), and optional
-/// thresholded `rayon` event-chunked parallelism (`0 ULP` identical to single-threaded
-/// execution).
+/// Widens `f32` NanoAOD slices to `f64` in registers, skips `NaN` distances, breaks ties in
+/// favor of smaller event-local index in B, and handles sliced Awkward arrays
+/// (`a_offsets[0] > 0`) cleanly. Uses branchless [`delta_phi`], register-only scans with lazy
+/// tie-safe `sqrt` for `rank == 0` and `rank == 1` (`0 ULP` identical even on 1-ULP `sqrt`
+/// ties), and optional thresholded `rayon` event-chunked parallelism (`0 ULP` identical to
+/// single-threaded execution).
 ///
-/// Reproduces, for rank 0, coffea's `a.nearest(b, return_metric=True)`, which is
-/// `ak.argmin` over `a.metric_table(b)`; the other ranks are `ak.argsort` over that table.
-/// They differ from this only on `NaN`: `argmin` passes a `NaN` over unless it comes first,
-/// and `argsort` puts every `NaN` first.
+/// Reproduces coffea's `a.nearest(b, return_metric=True)` (for `rank == 0`) and
+/// `ak.argsort(a.metric_table(b))[:, :, rank]` for higher ranks (except `NaN` distances are
+/// skipped rather than sorted first).
 /// <https://coffea-hep.readthedocs.io/en/latest/api/coffea.nanoevents.methods.vector.LorentzVector.html>
 ///
 /// # Panics
@@ -636,48 +634,7 @@ fn ranked_mixed<FA: Float, FB: Float>(
 /// Panics if `events(a_offsets) != events(b_offsets)`, if `eta`/`phi` lengths disagree, or
 /// if offsets are non-monotonic or out of bounds.
 #[allow(clippy::too_many_arguments)]
-pub fn ranked_by_distance(
-    a_offsets: &[usize],
-    a_eta: &[f64],
-    a_phi: &[f64],
-    b_offsets: &[usize],
-    b_eta: &[f64],
-    b_phi: &[f64],
-    rank: usize,
-    farthest: bool,
-) -> Vec<Option<(usize, f64)>> {
-    validate_pair_inputs(
-        "ranked_by_distance",
-        a_offsets,
-        a_eta,
-        a_phi,
-        b_offsets,
-        b_eta,
-        b_phi,
-    );
-    ranked_values_mixed(
-        a_offsets, a_eta, a_phi, b_offsets, b_eta, b_phi, rank, farthest,
-    )
-    .into_iter()
-    .map(|opt| opt.map(|m| (m.index, m.delta_r)))
-    .collect()
-}
-
-/// For each member of list A, the `rank`-th nearest (or farthest when `farthest` is `true`)
-/// member of list B in the same event, returned as a normalized [`Jagged<Option<Match>>`].
-///
-/// Widens `f32` NanoAOD slices to `f64` in registers, skips `NaN` distances, breaks ties in
-/// favor of smaller B index, and handles sliced Awkward arrays (`a_offsets[0] > 0`) cleanly.
-///
-/// Reproduces coffea's `a.nearest(b, return_metric=True)` (for `rank == 0, farthest == false`)
-/// and `ak.argsort(a.metric_table(b))[:, :, rank]` for higher ranks.
-///
-/// # Panics
-///
-/// Panics if `events(a_offsets) != events(b_offsets)`, if `eta`/`phi` lengths disagree, or
-/// if offsets are non-monotonic or out of bounds.
-#[allow(clippy::too_many_arguments)]
-pub fn ranked<F: Float>(
+pub fn ranked_nearest<F: Float>(
     a_offsets: &[usize],
     a_eta: &[F],
     a_phi: &[F],
@@ -685,10 +642,55 @@ pub fn ranked<F: Float>(
     b_eta: &[F],
     b_phi: &[F],
     rank: usize,
-    farthest: bool,
 ) -> Jagged<Option<Match>> {
     ranked_mixed(
-        "ranked", a_offsets, a_eta, a_phi, b_offsets, b_eta, b_phi, rank, farthest,
+        "ranked_nearest",
+        a_offsets,
+        a_eta,
+        a_phi,
+        b_offsets,
+        b_eta,
+        b_phi,
+        rank,
+        false,
+    )
+}
+
+/// For each member of list A, the `rank`-th farthest member of list B in the same event
+/// (`rank == 0` is farthest, `1` is second farthest, …), returned as a normalized
+/// [`Jagged<Option<Match>>`].
+///
+/// Widens `f32` NanoAOD slices to `f64` in registers, skips `NaN` distances, breaks ties in
+/// favor of smaller event-local index in B, and handles sliced Awkward arrays
+/// (`a_offsets[0] > 0`) cleanly. Uses branchless [`delta_phi`], register-only scans with lazy
+/// tie-safe `sqrt` for `rank == 0` and `rank == 1` (`0 ULP` identical even on 1-ULP `sqrt`
+/// ties), and optional thresholded `rayon` event-chunked parallelism (`0 ULP` identical to
+/// single-threaded execution).
+///
+/// # Panics
+///
+/// Panics if `events(a_offsets) != events(b_offsets)`, if `eta`/`phi` lengths disagree, or
+/// if offsets are non-monotonic or out of bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn ranked_farthest<F: Float>(
+    a_offsets: &[usize],
+    a_eta: &[F],
+    a_phi: &[F],
+    b_offsets: &[usize],
+    b_eta: &[F],
+    b_phi: &[F],
+    rank: usize,
+) -> Jagged<Option<Match>> {
+    ranked_mixed(
+        "ranked_farthest",
+        a_offsets,
+        a_eta,
+        a_phi,
+        b_offsets,
+        b_eta,
+        b_phi,
+        rank,
+        true,
     )
 }
 
@@ -1333,9 +1335,9 @@ fn nearest_self_serial<F: Float>(offsets: &[usize], eta: &[F], phi: &[F]) -> Vec
 /// same event, returned as a normalized [`Jagged<Option<Match>>`].
 ///
 /// Events with fewer than 2 members produce `None` for every entry; ties break toward smaller
-/// event-local index `j`; `NaN` distances are skipped. Unlike running `ranked(..., rank=1)`
-/// against self (which breaks down whenever two distinct objects have identical `(eta, phi)`
-/// at `ΔR == 0`), `nearest_self` strictly excludes `i == j`.
+/// event-local index `j`; `NaN` distances are skipped. Unlike running [`ranked_nearest`] with
+/// `rank == 1` against self (which breaks down whenever two distinct objects have identical
+/// `(eta, phi)` at `ΔR == 0`), `nearest_self` strictly excludes `i == j`.
 ///
 /// # Panics
 ///
@@ -1676,15 +1678,14 @@ impl<F: Float> Directions<'_, F> {
         )
     }
 
-    /// Finds the `rank`-th nearest (or farthest) member of `other` in each event ([`ranked`]).
-    pub fn ranked<G: Float>(
+    /// Finds the `rank`-th nearest member of `other` in each event ([`ranked_nearest`]).
+    pub fn ranked_nearest<G: Float>(
         self,
         other: Directions<'_, G>,
         rank: usize,
-        farthest: bool,
     ) -> Jagged<Option<Match>> {
         ranked_mixed(
-            "Directions::ranked",
+            "Directions::ranked_nearest",
             self.offsets,
             self.eta,
             self.phi,
@@ -1692,7 +1693,26 @@ impl<F: Float> Directions<'_, F> {
             other.eta,
             other.phi,
             rank,
-            farthest,
+            false,
+        )
+    }
+
+    /// Finds the `rank`-th farthest member of `other` in each event ([`ranked_farthest`]).
+    pub fn ranked_farthest<G: Float>(
+        self,
+        other: Directions<'_, G>,
+        rank: usize,
+    ) -> Jagged<Option<Match>> {
+        ranked_mixed(
+            "Directions::ranked_farthest",
+            self.offsets,
+            self.eta,
+            self.phi,
+            other.offsets,
+            other.eta,
+            other.phi,
+            rank,
+            true,
         )
     }
 
@@ -1781,7 +1801,7 @@ impl<F: Float> Directions<'_, F> {
 mod tests {
     use super::*;
 
-    /// Exact v0.1.4 naive sort reference for verifying 0-ULP bit-identity across all ranks.
+    /// Exact naive sort reference for verifying 0-ULP bit-identity across all ranks.
     #[allow(clippy::too_many_arguments)]
     fn ranked_reference(
         a_offsets: &[usize],
@@ -1792,7 +1812,7 @@ mod tests {
         b_phi: &[f64],
         rank: usize,
         farthest: bool,
-    ) -> Vec<Option<(usize, f64)>> {
+    ) -> Vec<Option<Match>> {
         let mut out = Vec::with_capacity(active_len(a_offsets));
         let mut distances: Vec<(usize, f64)> = Vec::new();
         for event in 0..events(a_offsets) {
@@ -1806,16 +1826,22 @@ mod tests {
                     }
                 }
                 distances.sort_by(|x, y| compare(x.1, y.1, farthest));
-                out.push(distances.get(rank).copied());
+                out.push(
+                    distances
+                        .get(rank)
+                        .map(|&(index, delta_r)| Match { index, delta_r }),
+                );
             }
         }
         out
     }
 
-    fn same_match_opt(a: Option<(usize, f64)>, b: Option<(usize, f64)>) -> bool {
+    fn same_match_opt(a: Option<Match>, b: Option<Match>) -> bool {
         match (a, b) {
             (None, None) => true,
-            (Some((ia, da)), Some((ib, db))) => ia == ib && da.to_bits() == db.to_bits(),
+            (Some(ma), Some(mb)) => {
+                ma.index == mb.index && ma.delta_r.to_bits() == mb.delta_r.to_bits()
+            }
             _ => false,
         }
     }
@@ -1825,32 +1851,34 @@ mod tests {
         // One event: two jets at eta 0 and 1; three muons at eta 0.1, 0.5 and 5.
         let (a_offsets, a_eta, a_phi) = ([0, 2], [0.0, 1.0], [0.0, 0.0]);
         let (b_offsets, b_eta, b_phi) = ([0, 3], [0.1, 0.5, 5.0], [0.0, 0.0, 0.0]);
-        let run = |rank, farthest| {
-            ranked_by_distance(
-                &a_offsets, &a_eta, &a_phi, &b_offsets, &b_eta, &b_phi, rank, farthest,
-            )
-        };
-        let at = |found: Vec<Option<(usize, f64)>>| {
+        let run_near =
+            |rank| ranked_nearest(&a_offsets, &a_eta, &a_phi, &b_offsets, &b_eta, &b_phi, rank);
+        let run_far =
+            |rank| ranked_farthest(&a_offsets, &a_eta, &a_phi, &b_offsets, &b_eta, &b_phi, rank);
+        let at = |found: Jagged<Option<Match>>| {
+            assert_eq!(found.offsets, [0, 2]);
             found
+                .values
                 .into_iter()
-                .map(|f| f.map(|(b, _)| b))
+                .map(|f| f.map(|m| m.index))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(at(run(0, false)), [Some(0), Some(1)]);
-        assert_eq!(at(run(1, false)), [Some(1), Some(0)]);
-        assert_eq!(at(run(2, false)), [Some(2), Some(2)]);
-        assert_eq!(at(run(0, true)), [Some(2), Some(2)]);
-        assert_eq!(at(run(1, true)), [Some(1), Some(0)]);
-        assert_eq!(at(run(2, true)), [Some(0), Some(1)]);
-        assert_eq!(at(run(3, false)), [None, None]);
-        let nearest = run(0, false);
-        assert!((nearest[0].unwrap().1 - 0.1).abs() < 1e-12);
+        assert_eq!(at(run_near(0)), [Some(0), Some(1)]);
+        assert_eq!(at(run_near(1)), [Some(1), Some(0)]);
+        assert_eq!(at(run_near(2)), [Some(2), Some(2)]);
+        assert_eq!(at(run_far(0)), [Some(2), Some(2)]);
+        assert_eq!(at(run_far(1)), [Some(1), Some(0)]);
+        assert_eq!(at(run_far(2)), [Some(0), Some(1)]);
+        assert_eq!(at(run_near(3)), [None, None]);
+        assert_eq!(at(run_far(3)), [None, None]);
+        let found = run_near(0);
+        assert!((found.values[0].unwrap().delta_r - 0.1).abs() < 1e-12);
     }
 
     #[test]
     fn a_member_with_no_direction_is_passed_over() {
         let run = |rank| {
-            ranked_by_distance(
+            ranked_nearest(
                 &[0, 1],
                 &[0.0],
                 &[0.0],
@@ -1858,15 +1886,21 @@ mod tests {
                 &[f64::NAN, 0.5],
                 &[0.0, 0.0],
                 rank,
-                false,
             )
+            .values
         };
-        assert_eq!(run(0), [Some((1, 0.5))]);
+        assert_eq!(
+            run(0),
+            [Some(Match {
+                index: 1,
+                delta_r: 0.5
+            })]
+        );
         assert_eq!(run(1), [None]);
 
         // NaN or Inf on A yields None.
         assert_eq!(
-            ranked_by_distance(
+            ranked_nearest(
                 &[0, 3],
                 &[f64::NAN, 0.0, 0.0],
                 &[0.0, f64::NAN, f64::INFINITY],
@@ -1874,15 +1908,15 @@ mod tests {
                 &[0.0],
                 &[0.0],
                 0,
-                false,
-            ),
+            )
+            .values,
             [None, None, None]
         );
     }
 
     #[test]
     fn an_event_with_no_others_has_no_nearest() {
-        let found = ranked_by_distance(
+        let found = ranked_nearest(
             &[0, 1, 2],
             &[0.0, 0.0],
             &[0.0, 0.0],
@@ -1890,10 +1924,16 @@ mod tests {
             &[0.0],
             &[0.0],
             0,
-            false,
         );
-        assert_eq!(found[0], None);
-        assert_eq!(found[1], Some((0, 0.0)));
+        assert_eq!(found.offsets, [0, 1, 2]);
+        assert_eq!(found.values[0], None);
+        assert_eq!(
+            found.values[1],
+            Some(Match {
+                index: 0,
+                delta_r: 0.0
+            })
+        );
     }
 
     #[test]
@@ -1903,8 +1943,6 @@ mod tests {
         // Specifically:
         //   b0: deta = 1.0, dphi = 1.4901161193847656e-8 (2^-26) -> dr2 = 1.0 + 2^-52 -> sqrt = 1.0
         //   b1: deta = 1.0, dphi = 0.0                           -> dr2 = 1.0         -> sqrt = 1.0
-        //   b2: deta = nextafter(1.0, 0.0), dphi = 0.0           -> dr2 = 1 - 2^-52? Let's pick
-        //       deta = 1.0, dphi = 0.0 vs (1.0, 2^-26) AND smaller/larger points in various orders.
         let eps_hi = f64::from_bits(0x3e50_0000_0000_0000); // 2^-26; eps_hi^2 = 2^-52
         let dr2_hi = 1.0_f64 * 1.0 + eps_hi * eps_hi;
         assert_eq!(dr2_hi, f64::from_bits(1.0_f64.to_bits() + 1));
@@ -1939,9 +1977,11 @@ mod tests {
                     let expected = ranked_reference(
                         &a_off, &a_eta, &a_phi, &b_off, b_eta, b_phi, rank, farthest,
                     );
-                    let got = ranked_by_distance(
-                        &a_off, &a_eta, &a_phi, &b_off, b_eta, b_phi, rank, farthest,
-                    );
+                    let got = if farthest {
+                        ranked_farthest(&a_off, &a_eta, &a_phi, &b_off, b_eta, b_phi, rank).values
+                    } else {
+                        ranked_nearest(&a_off, &a_eta, &a_phi, &b_off, b_eta, b_phi, rank).values
+                    };
                     assert_eq!(got.len(), expected.len());
                     for (g, e) in got.into_iter().zip(expected) {
                         assert!(
@@ -2222,8 +2262,12 @@ mod tests {
         assert_eq!(dirs_a.nearest_within(dirs_b, 0.3), nw64);
         assert_eq!(dirs_a.farthest(dirs_b), f64_far);
         assert_eq!(
-            dirs_a.ranked(dirs_b, 1, false),
-            ranked(&a_off, &a_eta64, &a_phi64, &b_off, &b_eta64, &b_phi64, 1, false)
+            dirs_a.ranked_nearest(dirs_b, 1),
+            ranked_nearest(&a_off, &a_eta64, &a_phi64, &b_off, &b_eta64, &b_phi64, 1)
+        );
+        assert_eq!(
+            dirs_a.ranked_farthest(dirs_b, 1),
+            ranked_farthest(&a_off, &a_eta64, &a_phi64, &b_off, &b_eta64, &b_phi64, 1)
         );
         assert_eq!(
             dirs_a.none_within_dr(dirs_b, 0.3),
@@ -2290,8 +2334,8 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "event count mismatch")]
-    fn ranked_by_distance_panics_on_event_count_mismatch() {
-        let _ = ranked_by_distance(
+    fn ranked_nearest_panics_on_event_count_mismatch() {
+        let _ = ranked_nearest(
             &[0, 1, 2],
             &[0.0, 1.0],
             &[0.0, 0.0],
@@ -2299,7 +2343,20 @@ mod tests {
             &[0.0],
             &[0.0],
             0,
-            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "event count mismatch")]
+    fn ranked_farthest_panics_on_event_count_mismatch() {
+        let _ = ranked_farthest(
+            &[0, 1, 2],
+            &[0.0, 1.0],
+            &[0.0, 0.0],
+            &[0, 1],
+            &[0.0],
+            &[0.0],
+            0,
         );
     }
 
@@ -2337,10 +2394,19 @@ mod tests {
         a_phi[base_a + 19] = f64::NAN;
         b_eta[base_b + 11] = f64::NAN;
 
-        for (rank, farthest) in [(0, false), (0, true), (1, false), (1, true), (2, false)] {
-            let par = ranked(
-                &a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, rank, farthest,
-            );
+        for (rank, farthest) in [
+            (0, false),
+            (0, true),
+            (1, false),
+            (1, true),
+            (2, false),
+            (2, true),
+        ] {
+            let par = if farthest {
+                ranked_farthest(&a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, rank)
+            } else {
+                ranked_nearest(&a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, rank)
+            };
             let ser = ranked_serial(
                 &a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, rank, farthest,
             );
@@ -2350,17 +2416,6 @@ mod tests {
                     p.map(|m| (m.index, m.delta_r.to_bits())),
                     s.map(|m| (m.index, m.delta_r.to_bits()))
                 );
-            }
-            if rank <= 1 {
-                let rbd = ranked_by_distance(
-                    &a_off, &a_eta, &a_phi, &b_off, &b_eta, &b_phi, rank, farthest,
-                );
-                for (r, s) in rbd.iter().zip(&ser) {
-                    assert_eq!(
-                        r.map(|(i, d)| (i, d.to_bits())),
-                        s.map(|m| (m.index, m.delta_r.to_bits()))
-                    );
-                }
             }
         }
 

@@ -12,6 +12,7 @@ use hep_root::Values;
 use crate::Jagged;
 
 /// Error returned when decoding a [`hep_root::Values`] buffer into typed flat or jagged columns.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RootColumnError {
     /// Column element [`Kind`] did not match the requested Rust scalar type.

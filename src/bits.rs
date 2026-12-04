@@ -10,37 +10,14 @@ use crate::BitInt;
 
 /// The bits of `value` that are also set in `mask`: `value & mask`.
 ///
-/// Preserved from v0.1.4 for `i64` scalar callers; see [`bit_and_slice`] for generic
-/// [`BitInt`] columns.
+/// Works on any [`BitInt`] (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`);
+/// see [`bit_and_slice`] for slices.
 ///
 /// Reproduces `numpy.bitwise_and`.
 /// <https://numpy.org/doc/stable/reference/generated/numpy.bitwise_and.html>
 #[inline]
-pub fn bit_and(value: i64, mask: i64) -> i64 {
-    value & mask
-}
-
-/// `value` shifted right by `places` bits. A signed number keeps its sign, as NumPy's
-/// arithmetic shift does; an unsigned number, held here by its bits, is shifted as the
-/// unsigned number it is.
-///
-/// Preserved from v0.1.4 for `i64` scalar callers; see [`shift_right_typed`] and
-/// [`shift_right_slice`] for type-safe generic [`BitInt`] shifts whose signedness follows
-/// the Rust integer type.
-///
-/// Reproduces `numpy.right_shift`.
-/// <https://numpy.org/doc/stable/reference/generated/numpy.right_shift.html>
-#[inline]
-pub fn shift_right(value: i64, places: u32, unsigned: bool) -> i64 {
-    if places >= 64 {
-        // NumPy leaves a shift this large undefined; nothing of the value survives it.
-        return if unsigned || value >= 0 { 0 } else { -1 };
-    }
-    if unsigned {
-        ((value as u64) >> places) as i64
-    } else {
-        value >> places
-    }
+pub fn bit_and<T: BitInt>(value: T, mask: T) -> T {
+    value.bit_and(mask)
 }
 
 /// Bitwise OR: `value | mask`.
@@ -84,13 +61,13 @@ pub fn shift_left<T: BitInt>(value: T, places: u32) -> T {
 /// (`i8`..`i64`) and logical (zero-filling) for unsigned types (`u8`..`u64`).
 ///
 /// When `places >= T::BITS`, clamps deterministically to `0` (for unsigned or non-negative
-/// signed inputs) or `-1` (for negative signed inputs), matching [`shift_right`] without a
-/// runtime `unsigned` flag.
+/// signed inputs) or `-1` (for negative signed inputs), avoiding C/NumPy undefined shift
+/// behavior.
 ///
 /// Reproduces `numpy.right_shift`.
 /// <https://numpy.org/doc/stable/reference/generated/numpy.right_shift.html>
 #[inline]
-pub fn shift_right_typed<T: BitInt>(value: T, places: u32) -> T {
+pub fn shift_right<T: BitInt>(value: T, places: u32) -> T {
     value.shr_clamped(places)
 }
 
@@ -205,7 +182,7 @@ pub fn shift_left_slice<T: BitInt>(values: &[T], places: u32) -> Vec<T> {
     values.iter().map(|&v| v.shl_clamped(places)).collect()
 }
 
-/// Elementwise typed right shift ([`shift_right_typed`]) across a slice of any [`BitInt`]
+/// Elementwise typed right shift ([`shift_right`]) across a slice of any [`BitInt`]
 /// width: arithmetic for signed slices, logical for unsigned slices, clamped for
 /// `places >= T::BITS`.
 ///
@@ -266,22 +243,25 @@ mod tests {
     #[test]
     fn a_packed_working_point_is_read_from_its_three_bits() {
         // Three working points packed three bits apart, as `vidNestedWPBitmap` is.
-        let packed = (0b111 << 6) | (0b010 << 3) | 0b100;
-        assert_eq!(bit_and(shift_right(packed, 0, false), 0b111), 0b100);
-        assert_eq!(bit_and(shift_right(packed, 3, false), 0b111), 0b010);
-        assert_eq!(bit_and(shift_right(packed, 6, false), 0b111), 0b111);
+        let packed: i32 = (0b111 << 6) | (0b010 << 3) | 0b100;
+        assert_eq!(bit_and(shift_right(packed, 0), 0b111), 0b100);
+        assert_eq!(bit_and(shift_right(packed, 3), 0b111), 0b010);
+        assert_eq!(bit_and(shift_right(packed, 6), 0b111), 0b111);
     }
 
     #[test]
     fn the_sign_is_kept_for_signed_and_not_for_unsigned() {
-        assert_eq!(shift_right(-8, 1, false), -4);
-        assert_eq!(shift_right(-1, 63, true), 1);
-        assert_eq!(shift_right(-1, 70, false), -1);
-        assert_eq!(shift_right(-1, 70, true), 0);
+        assert_eq!(shift_right(-8_i64, 1), -4);
+        assert_eq!(shift_right(u64::MAX, 63), 1);
+        assert_eq!(shift_right(-1_i64, 70), -1);
+        assert_eq!(shift_right(u64::MAX, 70), 0);
     }
 
     #[test]
     fn generic_scalar_bitwise_and_shift_ops_across_widths() {
+        assert_eq!(bit_and(0b1010_u8, 0b1100_u8), 0b1000_u8);
+        assert_eq!(bit_and(0b1010_i16, 0b1100_i16), 0b1000_i16);
+        assert_eq!(bit_and(11_i64, 2_i64), 2_i64);
         assert_eq!(bit_or(0b1010_u8, 0b0101_u8), 0b1111_u8);
         assert_eq!(bit_xor(0b1010_u16, 0b1100_u16), 0b0110_u16);
         assert_eq!(bit_not(0_u8), 0xff_u8);
@@ -295,14 +275,14 @@ mod tests {
         assert_eq!(shift_left(-1_i16, 16), 0_i16);
 
         // Typed right shift: logical for unsigned, arithmetic for signed.
-        assert_eq!(shift_right_typed(0x80_u8, 7), 1_u8);
-        assert_eq!(shift_right_typed(0xff_u8, 8), 0_u8);
-        assert_eq!(shift_right_typed(-8_i8, 1), -4_i8);
-        assert_eq!(shift_right_typed(-1_i8, 8), -1_i8);
-        assert_eq!(shift_right_typed(7_i8, 8), 0_i8);
-        assert_eq!(shift_right_typed(i64::MIN, 63), -1_i64);
-        assert_eq!(shift_right_typed(u64::MAX, 63), 1_u64);
-        assert_eq!(shift_right_typed(u64::MAX, 64), 0_u64);
+        assert_eq!(shift_right(0x80_u8, 7), 1_u8);
+        assert_eq!(shift_right(0xff_u8, 8), 0_u8);
+        assert_eq!(shift_right(-8_i8, 1), -4_i8);
+        assert_eq!(shift_right(-1_i8, 8), -1_i8);
+        assert_eq!(shift_right(7_i8, 8), 0_i8);
+        assert_eq!(shift_right(i64::MIN, 63), -1_i64);
+        assert_eq!(shift_right(u64::MAX, 63), 1_u64);
+        assert_eq!(shift_right(u64::MAX, 64), 0_u64);
     }
 
     #[test]
