@@ -1,19 +1,50 @@
-# Build and test on every push, with the Rust image from CERN's mirror of Docker Hub.
+# Build, test, lint, MSRV-check, build Python abi3 wheels, and verify live parity against
+# uproot, Awkward Array, NumPy, vector, coffea, and boost-histogram on every push.
+stages:
+  - test
+  - oracle
+
 test:
+  stage: test
   image: registry.cern.ch/docker.io/library/rust:1.91
   script:
+    - rustup component add clippy rustfmt
+    - cargo fmt --check
     - cargo test --all-targets --locked
     - cargo test --doc --locked
     - cargo test --all-targets --all-features --locked
     - cargo test --doc --all-features --locked
+    - cargo clippy --all-targets --locked -- -D warnings
+    - cargo clippy --all-targets --all-features --locked -- -D warnings
+    - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+    - cargo build --release --examples --all-features --locked
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - target/release/examples/verify_parity
 
-# Build the Python abi3 wheel with maturin and run its test suite.
-python:
+msrv:
+  stage: test
+  image: registry.cern.ch/docker.io/library/rust:1.88
+  script:
+    - cargo check --all-targets --locked
+    - cargo check --all-targets --all-features --locked
+    - cargo test --lib --all-features --locked
+
+# Build the Python abi3 wheel with maturin, run its full ecosystem parity suite, and verify
+# live Rust-vs-Python parity (TTree, Format 1.0 RNTuple, and 0-ULP Python bindings) on the same .root files.
+python_and_oracle:
+  stage: oracle
   image: registry.cern.ch/docker.io/library/rust:1.91
+  needs:
+    - job: test
+      artifacts: true
   script:
     - apt-get update -qq && apt-get install -y -qq python3-pip > /dev/null
     - export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
-    - pip install --quiet maturin==1.15.0 numpy awkward pyarrow
+    - pip install --quiet maturin==1.15.0 numpy awkward pyarrow uproot vector coffea boost-histogram hist
     - maturin build --release --locked --out python/dist -m python/Cargo.toml
     - pip install --quiet python/dist/*.whl
     - python3 -m unittest discover -v python/tests
+    - chmod +x target/release/examples/verify_parity tests/oracle/verify_all.sh tests/oracle/verify_parity.py
+    - ./tests/oracle/verify_all.sh --skip-cargo --prebuilt target/release/examples --require-oracles --check-python-bindings

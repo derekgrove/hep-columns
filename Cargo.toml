@@ -1,6 +1,6 @@
 [package]
 name = "hep-columns"
-version = "1.1.0"
+version = "2.0.0"
 description = "Zero-dependency deterministic columnar operations on HEP event and jagged arrays (kinematics, delta R, filtering, reductions, combinatorics, histograms, cutflows), matching NumPy, Awkward Array, Coffea, and vector"
 keywords = ["hep", "physics", "awkward", "jagged", "columnar"]
 categories = ["science", "mathematics"]
@@ -29,6 +29,10 @@ arrow-array = { version = "60", default-features = false, optional = true }
 arrow-buffer = { version = "60", default-features = false, optional = true }
 arrow-schema = { version = "60", default-features = false, optional = true }
 rayon = { version = "1", optional = true }
-hep-hist = { version = "0.1", optional = true }
-hep-root = { version = "0.4", optional = true }
+hep-hist = { version = "0.2", optional = true }
+hep-root = { version = "0.7", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+
+[[example]]
+name = "verify_parity"
+required-features = ["root", "hist", "rayon"]

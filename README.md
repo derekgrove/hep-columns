@@ -4,7 +4,7 @@ Zero-dependency, deterministic columnar operations on HEP event and jagged array
 
 Each operation is the Rust counterpart of one NumPy, Awkward Array, coffea, or vector call, and reproduces its result except where documented otherwise. Floating-point arithmetic runs in 64 bits (`f64`), widening `f32` NanoAOD slices losslessly in registers without allocating a copy; whole numbers are compared as whole numbers.
 
-**`1.x` stability guarantee:** All transcendental kernels are vendored in pure safe Rust from IEEE-754 `libm 0.2.16`, guaranteeing bit-for-bit (`0 ULP`) cross-platform determinism across architectures and `1.x` releases with zero default dependencies. Public error enums (`LayoutError`, `HistFillError`, `RootColumnError`, `ArrowColumnError`) are `#[non_exhaustive]` so `1.x` releases can add variants without breaking downstream callers.
+**`2.x` stability guarantee:** All transcendental kernels are vendored in pure safe Rust from IEEE-754 `libm 0.2.16`, guaranteeing bit-for-bit (`0 ULP`) cross-platform determinism across architectures and releases with zero default dependencies. Public error enums (`LayoutError`, `HistFillError`, `RootColumnError`, `ArrowColumnError`) are `#[non_exhaustive]` so minor releases can add variants without breaking downstream callers. Core zero-dependency APIs remain source- and bit-for-bit compatible with `1.x`; the `2.0` major bump reflects upgrading the public optional dependencies to `hep-hist 0.2` and `hep-root 0.7`.
 
 Checked against NumPy 2.5.1, Awkward Array 2.12.0, coffea 2026.7.0, and vector 1.8.1. Minimum Rust version: 1.88 (default zero-dependency build works on older toolchains; the optional `arrow` feature requires Rust 1.88).
 
@@ -272,7 +272,8 @@ Core binning and filling kernels have zero dependencies and use UHI / `hep-hist`
 
 - Binary search & bin lookup: `searchsorted_left`, `searchsorted_right` (matching `np.searchsorted`, including `NaN` after `+inf`), `bin_index_regular`, `bin_index_variable`.
 - Zero-dependency fillers: `fill_1d_regular`, `fill_1d_variable`, `fill_weighted_1d_regular`, `fill_weighted_1d_variable`, `fill_multi_weight_1d_regular`, `fill_multi_weight_1d_variable` (bin once across *K* systematic weight variations), `fill_weighted_2d_regular`, `fill_weighted_2d_variable`.
-- With feature `hist` (`hep-hist` 0.1): `fill_histogram_1d`, `fill_histogram_2d`, `fill_histogram_category_int`, `fill_histogram_bool`, and `HistFillError`, respecting `underflow`, `overflow`, `circular`, and `Int`/`Double`/`Weighted`/`Empty` storages.
+- With feature `hist` (`hep-hist` 0.2): `fill_histogram_1d`, `fill_histogram_2d`, `fill_histogram_category_str`, `fill_histogram_category_int`, `fill_histogram_bool`, `fill_profile_1d`, `fill_profile_2d`, and `HistFillError`, respecting `underflow`, `overflow`, `circular`, zero-bin `Integer` axes, and `Int`/`Double`/`Weighted`/`Mean`/`WeightedMean`/`Empty` storages.
+- With features `hist` and `rayon`: deterministic chunked parallel fillers `fill_histogram_1d_par` and `fill_histogram_2d_par`, reducing thread-local zeroed histograms in fixed chunk order via `hep_hist::Histogram::merge`.
 
 ```rust
 use hep_columns::hist::{bin_index_regular, fill_weighted_1d_regular, searchsorted_left};
@@ -294,9 +295,9 @@ All features are off by default (`default = []`, zero dependencies):
 | feature | dependency | adds |
 |---|---|---|
 | `arrow` | `arrow-array`, `arrow-buffer`, `arrow-schema` 60 | `arrow` module converting Apache Arrow arrays to and from `hep-columns` layouts (handling sliced arrays with `offsets[0] > 0` cleanly): `ArrowColumnError`, `offsets_i32`, `offsets_i64`, `from_list_array`, `from_large_list_array`, `from_list_array_nullable`, `from_large_list_array_nullable`, `from_list_array_bool`, `from_large_list_array_bool`, `from_list_array_bool_nullable`, `from_large_list_array_bool_nullable`, `primitive_values`, `from_primitive_array`, `from_primitive_array_nullable`, `from_boolean_array`, `from_boolean_array_nullable`, `to_list_array`, `to_large_list_array`, `to_list_array_nullable`, `to_large_list_array_nullable`, `to_list_array_bool`, `to_large_list_array_bool`, `to_list_array_bool_nullable`, `to_large_list_array_bool_nullable`, `to_primitive_array`, `to_primitive_array_nullable`, `to_boolean_array`, `to_boolean_array_nullable` |
-| `rayon` | `rayon 1` | thresholded event-chunked parallelism for large `vectors` and `tables` workloads (0-ULP identical to serial) |
-| `hist` | `hep-hist 0.1` | `hist::{fill_histogram_1d, fill_histogram_2d, fill_histogram_category_int, fill_histogram_bool, HistFillError}` |
-| `root` | `hep-root 0.4` | `root` module decoding `hep_root::Values` into `Jagged<T>` / `Vec<T>`: `offsets`, `RootColumnError`, `jagged_f32`, `jagged_f64`, `jagged_i8`, `jagged_u8`, `jagged_i16`, `jagged_u16`, `jagged_i32`, `jagged_u32`, `jagged_i64`, `jagged_u64`, `jagged_bool`, `flat_f32`, `flat_f64`, `flat_i8`, `flat_u8`, `flat_i16`, `flat_u16`, `flat_i32`, `flat_u32`, `flat_i64`, `flat_u64`, `flat_bool` |
+| `rayon` | `rayon 1` | thresholded event-chunked parallelism for large `vectors` and `tables` workloads (0-ULP identical to serial), plus deterministic chunked parallel histogram fills (`fill_histogram_1d_par`, `fill_histogram_2d_par`) when combined with `hist` |
+| `hist` | `hep-hist 0.2` | `hist::{fill_histogram_1d, fill_histogram_2d, fill_histogram_category_str, fill_histogram_category_int, fill_histogram_bool, fill_profile_1d, fill_profile_2d, HistFillError}` (and `fill_histogram_1d_par`, `fill_histogram_2d_par` with `rayon`) |
+| `root` | `hep-root 0.7` | `root` module decoding `hep_root::Values` (from `TTree` `read_range` or Format 1.0 `ROOT::RNTuple` `FieldData::into_values`) into `Jagged<T>` / `Vec<T>`: `offsets`, `RootColumnError`, `jagged_f32`, `jagged_f64`, `jagged_i8`, `jagged_u8`, `jagged_i16`, `jagged_u16`, `jagged_i32`, `jagged_u32`, `jagged_i64`, `jagged_u64`, `jagged_bool`, `flat_f32`, `flat_f64`, `flat_i8`, `flat_u8`, `flat_i16`, `flat_u16`, `flat_i32`, `flat_u32`, `flat_i64`, `flat_u64`, `flat_bool` |
 | `serde` | `serde 1` | `Serialize` / `Deserialize` on `Jagged`, `Selection`, `Order`, `Pairs`, `Triplets`, `CartesianPairs`, `Momentum`, `Transverse`, `OwnedParticles`, `Match`, `CutflowStep`, `PackedSelection`, `WeightStats`, `Weights`, `LumiMask` |
 
 With `features = ["arrow"]`, Arrow `ListArray` / `LargeListArray` / `PrimitiveArray` / `BooleanArray` columns interoperate directly with `hep-columns` (including zero-copy `primitive_values` borrowing and sliced arrays with `offsets[0] > 0`):
@@ -357,6 +358,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Python package (`python/`)
 
 Python bindings (`hep-columns` on PyPI, imported as `hep_columns`) live in `python/` and are built with PyO3 (`abi3-py311`) and `maturin` against `hep-columns` with `rayon` enabled. They accept NumPy arrays, Awkward `ListOffsetArray`s, and PyArrow `ListArray`/`LargeListArray`s with zero-copy `f32`/`f64` and narrow-integer ingestion, release the GIL around compute kernels, and reproduce the exact 0-ULP Rust results. See `python/README.md` for usage and build instructions.
+
+## Verification and cross-tool parity bench (`tests/oracle/`)
+
+Every module is cross-checked directly against **`uproot`**, **Awkward Array**, **NumPy**, **`vector`**, **`coffea`**, and **`boost-histogram`** on the **exact same `.root` input files** (both `TTree` and Format 1.0 `ROOT::RNTuple`). External users can run the full verification bench themselves—including against their own real CMS NanoAOD `.root` files—in one command:
+
+```bash
+pip install uproot awkward numpy vector coffea boost-histogram
+./tests/oracle/verify_all.sh
+./tests/oracle/verify_all.sh --skip-cargo --root-file /path/to/any_nanoaod.root
+```
+
+Both sides independently read the same `.root` file and compare every jagged offset, option mask, integer/boolean value, floating-point observable (printing `max_abs` and `max_ulp`), cutflow table, systematic weight, and UHI histogram/profile bin. See `tests/oracle/README.md` for full details.
 
 ## References
 

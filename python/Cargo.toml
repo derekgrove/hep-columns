@@ -2,7 +2,7 @@
 
 [package]
 name = "hep-columns-py"
-version = "1.1.0"
+version = "2.0.0"
 description = "Python bindings for hep-columns: deterministic, zero-copy columnar HEP operations on NumPy, Awkward Array, and PyArrow."
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-columns"

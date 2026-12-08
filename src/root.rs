@@ -1,8 +1,9 @@
 //! Optional `hep-root` integration for decoding flat and jagged columns directly from ROOT files.
 //!
-//! All decoders operate on [`hep_root::Values`] returned by `RootFile::read_range`, validating
-//! the element [`Kind`], flat-vs-jagged layout, byte alignment, and per-event count sums with
-//! zero `unsafe` code.
+//! All decoders operate on [`hep_root::Values`] returned by `RootFile::read_range` (for `TTree`s)
+//! or [`hep_root::FieldData::into_values`] (for Format 1.0 `ROOT::RNTuple`s), validating the
+//! element [`Kind`], flat-vs-jagged layout, byte alignment, and per-event count sums with zero
+//! `unsafe` code.
 
 use std::fmt;
 
@@ -600,14 +601,24 @@ mod tests {
         );
     }
 
+    fn testdata_file(filename: &str) -> Option<std::path::PathBuf> {
+        if let Ok(dir) = std::env::var("HEP_COLUMNS_TESTDATA_DIR") {
+            let p = Path::new(&dir).join(filename);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        let home = std::env::var_os("HOME")?;
+        let p = Path::new(&home).join(".local/skhepdata").join(filename);
+        p.exists().then_some(p)
+    }
+
     #[test]
     fn reads_real_cms_open_data_nanoaod_when_available() {
-        let path =
-            Path::new("/Users/derekgrove/.local/skhepdata/nanoAOD_2015_CMS_Open_Data_ttbar.root");
-        if !path.exists() {
+        let Some(path) = testdata_file("nanoAOD_2015_CMS_Open_Data_ttbar.root") else {
             return;
-        }
-        let rf = RootFile::open(LocalFile::open(path).unwrap()).unwrap();
+        };
+        let rf = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
         let tree = rf.tree("Events").unwrap();
         let n = tree.entries.min(200);
         assert!(n > 0);
@@ -648,5 +659,279 @@ mod tests {
         let n_jet = flat_u32(&rf.read_range(tree.branch("nJet").unwrap(), 0, n).unwrap()).unwrap();
         let expected_offsets = crate::counts_to_offsets(&n_jet);
         assert_eq!(jet_pt.offsets, expected_offsets);
+    }
+
+    #[test]
+    fn decodes_rntuple_flat_and_jagged_columns_via_into_values() {
+        use hep_root::rntuple::{
+            EntryValue, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions,
+        };
+        use std::io::Cursor;
+
+        let schema = RNTupleSchema::new()
+            .field("pass", FieldSpec::Bool)
+            .field("run", FieldSpec::U32)
+            .field("genWeight", FieldSpec::F64)
+            .field("Jet_pt", FieldSpec::rvec(FieldSpec::F32))
+            .field("Jet_partonFlavour", FieldSpec::vector(FieldSpec::I32));
+
+        let mut writer = RNTupleFileWriter::new(
+            Cursor::new(Vec::new()),
+            "rntuple_test.root",
+            "Events",
+            schema,
+            RNTupleWriteOptions::default(),
+        )
+        .unwrap();
+
+        writer
+            .fill(&[
+                EntryValue::Bool(true),
+                EntryValue::U32(273158),
+                EntryValue::F64(1.5),
+                EntryValue::List(vec![EntryValue::F32(65.0), EntryValue::F32(35.0)]),
+                EntryValue::List(vec![EntryValue::I32(5), EntryValue::I32(21)]),
+            ])
+            .unwrap();
+        writer
+            .fill(&[
+                EntryValue::Bool(false),
+                EntryValue::U32(273158),
+                EntryValue::F64(0.5),
+                EntryValue::List(vec![]),
+                EntryValue::List(vec![]),
+            ])
+            .unwrap();
+        writer
+            .fill(&[
+                EntryValue::Bool(true),
+                EntryValue::U32(273302),
+                EntryValue::F64(2.0),
+                EntryValue::List(vec![EntryValue::F32(120.5)]),
+                EntryValue::List(vec![EntryValue::I32(-5)]),
+            ])
+            .unwrap();
+
+        let bytes = writer.finish().unwrap().into_inner();
+        let rf = RootFile::open(MemorySource(bytes)).unwrap();
+        let nt = rf.rntuple_at("Events").unwrap();
+        assert_eq!(nt.entries, 3);
+
+        let pass = flat_bool(
+            &rf.read_field(&nt, "pass", 0, 3)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+        let run = flat_u32(
+            &rf.read_field(&nt, "run", 0, 3)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+        let gen_w = flat_f64(
+            &rf.read_field(&nt, "genWeight", 0, 3)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+        let jet_pt_vals = rf
+            .read_field(&nt, "Jet_pt", 0, 3)
+            .unwrap()
+            .into_values()
+            .unwrap();
+        let jet_pt = jagged_f32(&jet_pt_vals).unwrap();
+        let jet_flav = jagged_i32(
+            &rf.read_field(&nt, "Jet_partonFlavour", 0, 3)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(pass, vec![true, false, true]);
+        assert_eq!(run, vec![273158, 273158, 273302]);
+        assert_eq!(gen_w, vec![1.5, 0.5, 2.0]);
+        assert_eq!(offsets(&jet_pt_vals).unwrap(), vec![0, 2, 2, 3]);
+        assert_eq!(
+            jet_pt,
+            Jagged {
+                offsets: vec![0, 2, 2, 3],
+                values: vec![65.0, 35.0, 120.5],
+            }
+        );
+        assert_eq!(
+            jet_flav,
+            Jagged {
+                offsets: vec![0, 2, 2, 3],
+                values: vec![5, 21, -5],
+            }
+        );
+    }
+
+    #[cfg(feature = "hist")]
+    #[test]
+    fn rntuple_into_values_decode_and_fill_hep_hist() {
+        use crate::hist::{fill_histogram_1d, fill_profile_1d};
+        use crate::vectors::Particles;
+        use hep_hist::{json, zip, Axis, Histogram, Storage, StorageType};
+        use hep_root::rntuple::{
+            EntryValue, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions,
+        };
+        use std::io::Cursor;
+
+        // 1. Write a synthetic Format 1.0 ROOT::RNTuple with flat weights & jagged jet kinematics.
+        let schema = RNTupleSchema::new()
+            .field("genWeight", FieldSpec::F64)
+            .field("Jet_pt", FieldSpec::rvec(FieldSpec::F32))
+            .field("Jet_eta", FieldSpec::rvec(FieldSpec::F32))
+            .field("Jet_phi", FieldSpec::rvec(FieldSpec::F32))
+            .field("Jet_mass", FieldSpec::rvec(FieldSpec::F32));
+
+        let mut writer = RNTupleFileWriter::new(
+            Cursor::new(Vec::new()),
+            "nano_rntuple.root",
+            "Events",
+            schema,
+            RNTupleWriteOptions::default(),
+        )
+        .unwrap();
+
+        type JetRow<'a> = (f64, &'a [(f32, f32, f32, f32)]);
+        let rows: &[JetRow<'_>] = &[
+            (1.5, &[(60.0, 0.5, 0.2, 8.0), (40.0, -0.5, -2.9, 5.0)]),
+            (0.8, &[]),
+            (
+                2.0,
+                &[
+                    (80.0, 0.1, 1.0, 10.0),
+                    (50.0, 0.4, -2.0, 7.0),
+                    (30.0, -1.2, 0.0, 4.0),
+                ],
+            ),
+            (1.2, &[(45.0, -0.8, 0.5, 6.0)]),
+        ];
+        for &(w, jets) in rows {
+            writer
+                .fill(&[
+                    EntryValue::F64(w),
+                    EntryValue::List(jets.iter().map(|j| EntryValue::F32(j.0)).collect()),
+                    EntryValue::List(jets.iter().map(|j| EntryValue::F32(j.1)).collect()),
+                    EntryValue::List(jets.iter().map(|j| EntryValue::F32(j.2)).collect()),
+                    EntryValue::List(jets.iter().map(|j| EntryValue::F32(j.3)).collect()),
+                ])
+                .unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+
+        // 2. Read RNTuple fields via `FieldData::into_values` and decode with `hep_columns::root`.
+        let rf = RootFile::open(MemorySource(bytes)).unwrap();
+        let nt = rf.rntuple_at("Events").unwrap();
+        let n = nt.entries;
+        let gen_w = flat_f64(
+            &rf.read_field(&nt, "genWeight", 0, n)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+        let pt = jagged_f32(
+            &rf.read_field(&nt, "Jet_pt", 0, n)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+        let eta = jagged_f32(
+            &rf.read_field(&nt, "Jet_eta", 0, n)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+        let phi = jagged_f32(
+            &rf.read_field(&nt, "Jet_phi", 0, n)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+        let mass = jagged_f32(
+            &rf.read_field(&nt, "Jet_mass", 0, n)
+                .unwrap()
+                .into_values()
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Compute event HT and leading jet pt via `hep_columns::vectors::Particles`.
+        let jets = Particles::new(
+            &pt.offsets,
+            &pt.values,
+            &eta.values,
+            &phi.values,
+            Some(&mass.values),
+        );
+        let ht = jets.ht();
+        assert_eq!(ht, vec![100.0, 0.0, 160.0, 45.0]);
+        let dijet_m = jets.pair_masses();
+        assert_eq!(dijet_m.events(), 4);
+        assert_eq!(dijet_m.len(), 4); // C(2,2) + C(0,2) + C(3,2) + C(1,2)
+
+        // 4. Fill both a weighted `hep_hist::Histogram` and a `WeightedMean` profile, and
+        //    verify sparse JSON + Deflate/sparse ZIP round-trip with `eq_bits`.
+        let mut h_ht = Histogram::new(
+            vec![Axis::regular(4, 0.0, 200.0).with_metadata("name", "ht")],
+            Storage::Empty(StorageType::Weighted),
+        )
+        .unwrap()
+        .with_metadata("label", "RNTuple HT");
+        fill_histogram_1d(&mut h_ht, &ht, Some(&gen_w)).unwrap();
+        // Bins [0,50): evt1(0, w=0.8) + evt3(45, w=1.2) -> 2.0 (var 0.64 + 1.44 = 2.08)
+        // Bin [50,100): 0; Bin [100,150): evt0(100, w=1.5); Bin [150,200): evt2(160, w=2.0)
+        assert!((h_ht.values(false)[0] - 2.0).abs() < 1e-12);
+        assert!((h_ht.variances(false).unwrap()[0] - 2.08).abs() < 1e-12);
+        assert!((h_ht.values(false)[2] - 1.5).abs() < 1e-12);
+        assert!((h_ht.values(false)[3] - 2.0).abs() < 1e-12);
+
+        // Profile average jet mass vs jet pt across all jets in the RNTuple.
+        let jet_event_w = crate::lists::broadcast_event(&pt.offsets, &gen_w);
+        let mut p_mass = Histogram::zeros(
+            vec![Axis::regular(2, 0.0, 100.0).without_flow()],
+            StorageType::WeightedMean,
+        )
+        .unwrap();
+        fill_profile_1d(
+            &mut p_mass,
+            &pt.values,
+            &mass.values,
+            Some(&jet_event_w.values),
+        )
+        .unwrap();
+        // Bin [0, 50): (40, m=5, w=1.5), (30, m=4, w=2.0), (45, m=6, w=1.2)
+        // Bin [50, 100): (60, m=8, w=1.5), (80, m=10, w=2.0), (50, m=7, w=2.0)
+        let expected_m0 = (5.0 * 1.5 + 4.0 * 2.0 + 6.0 * 1.2) / (1.5 + 2.0 + 1.2);
+        let expected_m1 = (8.0 * 1.5 + 10.0 * 2.0 + 7.0 * 2.0) / (1.5 + 2.0 + 2.0);
+        assert!((p_mass.values(true)[0] - expected_m0).abs() < 1e-12);
+        assert!((p_mass.values(true)[1] - expected_m1).abs() < 1e-12);
+
+        let sparse_json = json::to_string_sparse(&h_ht).unwrap();
+        assert!(json::from_str(&sparse_json).unwrap().eq_bits(&h_ht));
+        let opts = zip::WriteOptions::new()
+            .with_compression(zip::Compression::Deflated)
+            .with_sparse(true);
+        let zip_bytes = zip::write_with(
+            Cursor::new(Vec::new()),
+            [("ht", &h_ht), ("jet_mass_vs_pt", &p_mass)],
+            &opts,
+        )
+        .unwrap()
+        .into_inner();
+        let restored = zip::read(Cursor::new(zip_bytes)).unwrap();
+        assert!(restored["ht"].eq_bits(&h_ht));
+        assert!(restored["jet_mass_vs_pt"].eq_bits(&p_mass));
     }
 }

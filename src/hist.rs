@@ -10,8 +10,11 @@
 //!   streaming or chunked fills across ROOT baskets.
 //!
 //! When the optional `hist` feature is enabled, this module also provides direct filling helpers
-//! for [`hep_hist::Histogram`] that respect every `AxisKind` flow and circularity flag as well as
-//! `Int`, `Double`, `Weighted`, and `Empty` storages.
+//! for [`hep_hist::Histogram`] that respect every `AxisKind` flow and circularity flag across
+//! `Regular` (including `Integer`), `Variable`, `CategoryStr`, `CategoryInt`, and `Boolean` axes
+//! as well as `Int`, `Double`, `Weighted`, `Mean`, `WeightedMean`, and `Empty` storages. Enabling
+//! both `hist` and `rayon` additionally exposes deterministic chunked parallel fill helpers
+//! ([`fill_histogram_1d_par`], [`fill_histogram_2d_par`]) backed by [`hep_hist::Histogram::merge`].
 
 use crate::Float;
 
@@ -676,21 +679,23 @@ pub enum HistFillError {
         kind: &'static str,
     },
     /// The histogram's storage cannot accept the requested fill (for instance, weighted fills into
-    /// `Int` storage or filling profile `Mean`/`WeightedMean` storages without sample values).
+    /// `Int` or `Mean` storage, count fills into profile `Mean`/`WeightedMean` storages without
+    /// sample values, or profile fills into `Int`/`Double`/`Weighted` storages).
     UnsupportedStorage {
         /// Schema type name of the storage.
         storage: &'static str,
         /// Explanation of why the storage cannot be filled.
         reason: &'static str,
     },
-    /// Input coordinate or weight slices have mismatched lengths.
+    /// Input coordinate, sample, or weight slices have mismatched lengths.
     LengthMismatch {
         /// Expected slice length.
         expected: usize,
         /// Actual slice length.
         actual: usize,
     },
-    /// The histogram failed [`hep_hist::Histogram::validate`] or has a zero-bin regular axis.
+    /// The histogram failed [`hep_hist::Histogram::validate`], failed [`hep_hist::Histogram::merge`]
+    /// (for example on `i64` count overflow), or has an invalid zero-bin regular axis.
     InvalidHistogram(String),
 }
 
@@ -752,7 +757,8 @@ impl<'a> ContinuousAxis<'a> {
                 overflow,
                 circular,
             } => {
-                if *bins == 0 {
+                let integer_lower = axis.integer_bounds().map(|(lo, _)| lo);
+                if *bins == 0 && integer_lower.is_none() {
                     return Err(HistFillError::InvalidHistogram(format!(
                         "axis {index}: regular axis has 0 bins"
                     )));
@@ -764,7 +770,7 @@ impl<'a> ContinuousAxis<'a> {
                     underflow: *underflow,
                     overflow: *overflow,
                     circular: *circular,
-                    integer_lower: axis.integer_bounds().map(|(lo, _)| lo),
+                    integer_lower,
                 })
             }
             hep_hist::AxisKind::Variable {
@@ -802,6 +808,16 @@ impl<'a> ContinuousAxis<'a> {
                 circular,
                 integer_lower,
             } => {
+                // Valid zero-bin `Integer(k, k)` axis (`lower == upper`): no interior bins,
+                // route strictly below `lower` to underflow and `>= lower` to overflow.
+                if bins == 0 {
+                    return if value < lower {
+                        underflow.then_some(0)
+                    } else {
+                        overflow.then_some(underflow as usize)
+                    };
+                }
+
                 // Normalize reversed axes (`upper < lower`, allowed by boost-histogram & hep-hist)
                 // by negating bounds and value.
                 let (v, lo, hi, int_lo) = if lower < upper {
@@ -954,14 +970,24 @@ fn wrap_regular_bin(bins: usize, lo: f64, hi: f64, value: f64, int_lo: Option<i6
     }
 }
 
-/// Validates that `hist.storage` is compatible with `weighted` fills, upgrading `Storage::Empty`
-/// into allocated zeroed storage on success. Never mutates `hist` on error.
+/// Upgrades [`hep_hist::Storage::Empty`] into dense zeroed storage in place; dense storages are
+/// left untouched.
 #[cfg(feature = "hist")]
-fn check_and_prepare_storage(
-    hist: &mut hep_hist::Histogram,
+fn ensure_dense_storage(hist: &mut hep_hist::Histogram) {
+    if hist.storage.is_empty() {
+        let cells = hist.cells(true);
+        let placeholder = hep_hist::Storage::Empty(hist.storage.storage_type());
+        let empty = std::mem::replace(&mut hist.storage, placeholder);
+        hist.storage = empty.into_dense(cells);
+    }
+}
+
+/// Validates that `storage_type` accepts count/weighted histogram fills.
+#[cfg(feature = "hist")]
+fn check_storage_for_counts(
+    storage_type: hep_hist::StorageType,
     weighted: bool,
 ) -> Result<(), HistFillError> {
-    let storage_type = hist.storage.storage_type();
     match storage_type {
         hep_hist::StorageType::Int => {
             if weighted {
@@ -970,21 +996,85 @@ fn check_and_prepare_storage(
                     reason: "weighted fill requires Double or Weighted storage",
                 });
             }
+            Ok(())
         }
-        hep_hist::StorageType::Double | hep_hist::StorageType::Weighted => {}
+        hep_hist::StorageType::Double | hep_hist::StorageType::Weighted => Ok(()),
         hep_hist::StorageType::Mean | hep_hist::StorageType::WeightedMean => {
-            return Err(HistFillError::UnsupportedStorage {
+            Err(HistFillError::UnsupportedStorage {
                 storage: storage_type.name(),
                 reason:
                     "profile storages (mean/weighted_mean) cannot be filled without sample values",
-            });
+            })
         }
     }
-    if let hep_hist::Storage::Empty(t) = hist.storage {
-        let cells = hist.cells(true);
-        hist.storage = hep_hist::Storage::zeros(t, cells);
-    }
+}
+
+/// Validates that `hist.storage` is compatible with `weighted` fills, upgrading `Storage::Empty`
+/// into allocated zeroed storage on success. Never mutates `hist` on error.
+#[cfg(feature = "hist")]
+fn check_and_prepare_storage(
+    hist: &mut hep_hist::Histogram,
+    weighted: bool,
+) -> Result<(), HistFillError> {
+    check_storage_for_counts(hist.storage.storage_type(), weighted)?;
+    ensure_dense_storage(hist);
     Ok(())
+}
+
+/// Validates that `storage_type` accepts profile (`Mean`/`WeightedMean`) fills.
+#[cfg(feature = "hist")]
+fn check_storage_for_profile(
+    storage_type: hep_hist::StorageType,
+    weighted: bool,
+) -> Result<(), HistFillError> {
+    match storage_type {
+        hep_hist::StorageType::Mean => {
+            if weighted {
+                return Err(HistFillError::UnsupportedStorage {
+                    storage: storage_type.name(),
+                    reason: "weighted profile fill requires WeightedMean storage",
+                });
+            }
+            Ok(())
+        }
+        hep_hist::StorageType::WeightedMean => Ok(()),
+        hep_hist::StorageType::Int
+        | hep_hist::StorageType::Double
+        | hep_hist::StorageType::Weighted => Err(HistFillError::UnsupportedStorage {
+            storage: storage_type.name(),
+            reason: "profile fill requires Mean or WeightedMean storage",
+        }),
+    }
+}
+
+/// Validates that `hist.storage` is compatible with profile fills, upgrading `Storage::Empty`
+/// into allocated zeroed storage on success. Never mutates `hist` on error.
+#[cfg(feature = "hist")]
+fn check_and_prepare_profile_storage(
+    hist: &mut hep_hist::Histogram,
+    weighted: bool,
+) -> Result<(), HistFillError> {
+    check_storage_for_profile(hist.storage.storage_type(), weighted)?;
+    ensure_dense_storage(hist);
+    Ok(())
+}
+
+/// Reliability-weights variance denominator `(w * w - w2) / w` (with overflow fallback `w - w2 / w`),
+/// matching `hep-hist::Histogram::merge` and `boost-histogram` so single-fill non-dyadic weights
+/// yield exact `0.0` (and therefore `NaN` variance).
+#[cfg(feature = "hist")]
+#[inline]
+fn wm_denom(w: f64, w2: f64) -> f64 {
+    if w == 0.0 {
+        0.0
+    } else {
+        let ww = w * w;
+        if ww.is_finite() {
+            (ww - w2) / w
+        } else {
+            w - w2 / w
+        }
+    }
 }
 
 /// Accumulates a stream of `(cell_index, weight)` fills into a prepared `hep_hist::Storage`.
@@ -1037,8 +1127,251 @@ fn accumulate_cells(
     }
 }
 
-/// Fills a 1D [`hep_hist::Histogram`] whose axis is [`hep_hist::AxisKind::Regular`] or
-/// [`hep_hist::AxisKind::Variable`].
+#[cfg(feature = "hist")]
+#[inline]
+fn update_mean_cell(count: &mut f64, mean: &mut f64, m2: &mut f64, y: f64) {
+    if *count == 0.0 {
+        *count = 1.0;
+        *mean = y;
+        *m2 = 0.0;
+    } else {
+        let n_new = *count + 1.0;
+        let delta = y - *mean;
+        let mean_new = *mean + delta / n_new;
+        let delta2 = y - mean_new;
+        *count = n_new;
+        *mean = mean_new;
+        *m2 += delta * delta2;
+    }
+}
+
+#[cfg(feature = "hist")]
+#[inline]
+fn finalize_mean_variance(n: f64, m2: f64) -> f64 {
+    if n == 0.0 {
+        0.0
+    } else if n > 1.0 {
+        m2 / (n - 1.0)
+    } else {
+        f64::NAN
+    }
+}
+
+#[cfg(feature = "hist")]
+#[inline]
+fn update_weighted_mean_cell(
+    w: &mut f64,
+    w2: &mut f64,
+    mean: &mut f64,
+    m2: &mut f64,
+    y: f64,
+    wi: f64,
+) {
+    if *w == 0.0 && *w2 == 0.0 {
+        *w = wi;
+        *w2 = wi * wi;
+        *mean = y;
+        *m2 = 0.0;
+    } else {
+        let w_new = *w + wi;
+        let w2_new = *w2 + wi * wi;
+        *w = w_new;
+        *w2 = w2_new;
+        if w_new != 0.0 {
+            let delta = y - *mean;
+            let mean_new = *mean + (wi / w_new) * delta;
+            let delta2 = y - mean_new;
+            *mean = mean_new;
+            *m2 += wi * delta * delta2;
+        } else {
+            *mean = 0.0;
+            *m2 = 0.0;
+        }
+    }
+}
+
+#[cfg(feature = "hist")]
+#[inline]
+fn finalize_weighted_mean_variance(w: f64, w2: f64, m2: f64) -> f64 {
+    let d = wm_denom(w, w2);
+    if d > 0.0 && d.is_finite() {
+        m2 / d
+    } else {
+        f64::NAN
+    }
+}
+
+/// Accumulates a stream of `(cell_index, sample, optional_weight)` fills into a prepared
+/// `Mean` or `WeightedMean` storage using numerically stable Welford / West updates.
+///
+/// Untouched cells retain their exact prior values and variances.
+#[cfg(feature = "hist")]
+fn accumulate_profile_cells<S: Float>(
+    storage: &mut hep_hist::Storage,
+    samples: &[S],
+    weights: Option<&[f64]>,
+    mut cell_at: impl FnMut(usize) -> Option<usize>,
+) {
+    let len = samples.len();
+    if len == 0 {
+        return;
+    }
+    match (storage, weights) {
+        (
+            hep_hist::Storage::Mean {
+                counts,
+                values,
+                variances,
+            },
+            None,
+        ) => {
+            let cells = counts.len();
+            if len.saturating_mul(4) >= cells {
+                let mut m2 = vec![0.0; cells];
+                let mut touched = vec![false; cells];
+                for (i, &raw_sample) in samples.iter().enumerate() {
+                    if let Some(cell) = cell_at(i) {
+                        if !touched[cell] {
+                            touched[cell] = true;
+                            let n_old = counts[cell];
+                            let v_old = variances[cell];
+                            m2[cell] = if n_old > 1.0 && v_old.is_finite() {
+                                v_old * (n_old - 1.0)
+                            } else {
+                                0.0
+                            };
+                        }
+                        update_mean_cell(
+                            &mut counts[cell],
+                            &mut values[cell],
+                            &mut m2[cell],
+                            raw_sample.to_f64(),
+                        );
+                    }
+                }
+                for cell in 0..cells {
+                    if touched[cell] {
+                        variances[cell] = finalize_mean_variance(counts[cell], m2[cell]);
+                    }
+                }
+            } else {
+                let mut touched_m2: HashMap<usize, f64> = HashMap::new();
+                for (i, &raw_sample) in samples.iter().enumerate() {
+                    if let Some(cell) = cell_at(i) {
+                        let m2_entry = touched_m2.entry(cell).or_insert_with(|| {
+                            let n_old = counts[cell];
+                            let v_old = variances[cell];
+                            if n_old > 1.0 && v_old.is_finite() {
+                                v_old * (n_old - 1.0)
+                            } else {
+                                0.0
+                            }
+                        });
+                        update_mean_cell(
+                            &mut counts[cell],
+                            &mut values[cell],
+                            m2_entry,
+                            raw_sample.to_f64(),
+                        );
+                    }
+                }
+                for (cell, m2_val) in touched_m2 {
+                    variances[cell] = finalize_mean_variance(counts[cell], m2_val);
+                }
+            }
+        }
+        (
+            hep_hist::Storage::WeightedMean {
+                sum_of_weights,
+                sum_of_weights_squared,
+                values,
+                variances,
+            },
+            ws,
+        ) => {
+            let cells = sum_of_weights.len();
+            if len.saturating_mul(4) >= cells {
+                let mut m2 = vec![0.0; cells];
+                let mut touched = vec![false; cells];
+                for (i, &raw_sample) in samples.iter().enumerate() {
+                    let wi = ws.map_or(1.0, |w| w[i]);
+                    if wi == 0.0 {
+                        continue;
+                    }
+                    if let Some(cell) = cell_at(i) {
+                        if !touched[cell] {
+                            touched[cell] = true;
+                            let d_old =
+                                wm_denom(sum_of_weights[cell], sum_of_weights_squared[cell]);
+                            let v_old = variances[cell];
+                            m2[cell] = if d_old > 0.0 && d_old.is_finite() && v_old.is_finite() {
+                                v_old * d_old
+                            } else {
+                                0.0
+                            };
+                        }
+                        update_weighted_mean_cell(
+                            &mut sum_of_weights[cell],
+                            &mut sum_of_weights_squared[cell],
+                            &mut values[cell],
+                            &mut m2[cell],
+                            raw_sample.to_f64(),
+                            wi,
+                        );
+                    }
+                }
+                for cell in 0..cells {
+                    if touched[cell] {
+                        variances[cell] = finalize_weighted_mean_variance(
+                            sum_of_weights[cell],
+                            sum_of_weights_squared[cell],
+                            m2[cell],
+                        );
+                    }
+                }
+            } else {
+                let mut touched_m2: HashMap<usize, f64> = HashMap::new();
+                for (i, &raw_sample) in samples.iter().enumerate() {
+                    let wi = ws.map_or(1.0, |w| w[i]);
+                    if wi == 0.0 {
+                        continue;
+                    }
+                    if let Some(cell) = cell_at(i) {
+                        let m2_entry = touched_m2.entry(cell).or_insert_with(|| {
+                            let d_old =
+                                wm_denom(sum_of_weights[cell], sum_of_weights_squared[cell]);
+                            let v_old = variances[cell];
+                            if d_old > 0.0 && d_old.is_finite() && v_old.is_finite() {
+                                v_old * d_old
+                            } else {
+                                0.0
+                            }
+                        });
+                        update_weighted_mean_cell(
+                            &mut sum_of_weights[cell],
+                            &mut sum_of_weights_squared[cell],
+                            &mut values[cell],
+                            m2_entry,
+                            raw_sample.to_f64(),
+                            wi,
+                        );
+                    }
+                }
+                for (cell, m2_val) in touched_m2 {
+                    variances[cell] = finalize_weighted_mean_variance(
+                        sum_of_weights[cell],
+                        sum_of_weights_squared[cell],
+                        m2_val,
+                    );
+                }
+            }
+        }
+        _ => unreachable!("storage validated and initialized by check_and_prepare_profile_storage"),
+    }
+}
+
+/// Fills a 1D [`hep_hist::Histogram`] whose axis is [`hep_hist::AxisKind::Regular`] (including
+/// `Integer`) or [`hep_hist::AxisKind::Variable`].
 ///
 /// Respects the axis's `underflow`, `overflow`, and `circular` flags. Supports `Int` (unweighted
 /// only), `Double`, and `Weighted` storages; an `Empty` storage of one of those types is upgraded
@@ -1080,8 +1413,8 @@ pub fn fill_histogram_1d<F: Float>(
     Ok(())
 }
 
-/// Fills a 2D [`hep_hist::Histogram`] whose axes are [`hep_hist::AxisKind::Regular`] or
-/// [`hep_hist::AxisKind::Variable`] (including mixed Regular × Variable histograms).
+/// Fills a 2D [`hep_hist::Histogram`] whose axes are [`hep_hist::AxisKind::Regular`] (including
+/// `Integer`) or [`hep_hist::AxisKind::Variable`] (including mixed Regular × Variable histograms).
 ///
 /// Respects each axis's `underflow`, `overflow`, and `circular` flags, using row-major indexing
 /// (`ix * y_extent + iy`). Entries with `NaN` or dropped flow on either axis are ignored.
@@ -1133,6 +1466,59 @@ pub fn fill_histogram_2d<F: Float>(
             Some(ix * y_extent + iy)
         },
         x.len(),
+    );
+    Ok(())
+}
+
+/// Fills a 1D [`hep_hist::Histogram`] with a [`hep_hist::AxisKind::CategoryStr`] axis.
+///
+/// Matches string categories in their schema order. Values not present in `categories` go into
+/// the trailing flow bin when `flow == true`, or are ignored when `flow == false`. Accepts any
+/// slice of string-like items (`&[&str]`, `&[String]`, etc.).
+#[cfg(feature = "hist")]
+pub fn fill_histogram_category_str<S: AsRef<str>>(
+    hist: &mut hep_hist::Histogram,
+    values: &[S],
+    weights: Option<&[f64]>,
+) -> Result<(), HistFillError> {
+    hist.validate()
+        .map_err(|e| HistFillError::InvalidHistogram(e.to_string()))?;
+    if hist.axes.len() != 1 {
+        return Err(HistFillError::AxisCountMismatch {
+            expected: 1,
+            actual: hist.axes.len(),
+        });
+    }
+    if let Some(ws) = weights {
+        if ws.len() != values.len() {
+            return Err(HistFillError::LengthMismatch {
+                expected: values.len(),
+                actual: ws.len(),
+            });
+        }
+    }
+    if !matches!(hist.axes[0].kind, hep_hist::AxisKind::CategoryStr { .. }) {
+        return Err(HistFillError::UnsupportedAxis {
+            axis: 0,
+            kind: hist.axes[0].type_name(),
+        });
+    }
+    check_and_prepare_storage(hist, weights.is_some())?;
+
+    let hep_hist::AxisKind::CategoryStr { categories, flow } = &hist.axes[0].kind else {
+        unreachable!("axis kind checked above");
+    };
+    let mut lookup: HashMap<&str, usize> = HashMap::with_capacity(categories.len());
+    for (idx, cat) in categories.iter().enumerate() {
+        lookup.insert(cat.as_str(), idx);
+    }
+    let flow_bin = flow.then_some(categories.len());
+    let storage = &mut hist.storage;
+    accumulate_cells(
+        storage,
+        weights,
+        |i| lookup.get(values[i].as_ref()).copied().or(flow_bin),
+        values.len(),
     );
     Ok(())
 }
@@ -1228,6 +1614,340 @@ pub fn fill_histogram_bool(
         |i| Some(usize::from(values[i])),
         values.len(),
     );
+    Ok(())
+}
+
+/// Fills a 1D profile [`hep_hist::Histogram`] (`Mean` or `WeightedMean` storage) whose axis is
+/// [`hep_hist::AxisKind::Regular`] (including `Integer`) or [`hep_hist::AxisKind::Variable`].
+///
+/// Uses numerically stable Welford / West online updates matching [`hep_hist::Histogram::merge`]
+/// and `boost-histogram`:
+/// - `Mean` storage accepts unweighted fills (`weights == None`) and stores sample variance
+///   `M2 / (n - 1)` (`NaN` for 1-fill cells, `0.0` for empty cells).
+/// - `WeightedMean` storage accepts weighted (`weights == Some(_)`) or unweighted (`weights == None`,
+///   unit weight `1.0`) fills and stores reliability-weighted sample variance `M2 / ((W^2 - W2) / W)`
+///   (`NaN` when the denominator is non-positive, including empty and single-fill cells).
+/// - `Empty(Mean)` and `Empty(WeightedMean)` storages are automatically upgraded to dense storage.
+/// - Entries with `NaN` coordinate or dropped flow are ignored; streaming across multiple calls
+///   accumulates cleanly onto existing bin statistics.
+#[cfg(feature = "hist")]
+pub fn fill_profile_1d<F: Float, S: Float>(
+    hist: &mut hep_hist::Histogram,
+    values: &[F],
+    samples: &[S],
+    weights: Option<&[f64]>,
+) -> Result<(), HistFillError> {
+    hist.validate()
+        .map_err(|e| HistFillError::InvalidHistogram(e.to_string()))?;
+    if hist.axes.len() != 1 {
+        return Err(HistFillError::AxisCountMismatch {
+            expected: 1,
+            actual: hist.axes.len(),
+        });
+    }
+    if samples.len() != values.len() {
+        return Err(HistFillError::LengthMismatch {
+            expected: values.len(),
+            actual: samples.len(),
+        });
+    }
+    if let Some(ws) = weights {
+        if ws.len() != values.len() {
+            return Err(HistFillError::LengthMismatch {
+                expected: values.len(),
+                actual: ws.len(),
+            });
+        }
+    }
+    let _ = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+    check_and_prepare_profile_storage(hist, weights.is_some())?;
+
+    let axis = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+    let storage = &mut hist.storage;
+    accumulate_profile_cells(storage, samples, weights, |i| {
+        axis.cell_index(values[i].to_f64())
+    });
+    Ok(())
+}
+
+/// Fills a 2D profile [`hep_hist::Histogram`] (`Mean` or `WeightedMean` storage) whose axes are
+/// [`hep_hist::AxisKind::Regular`] (including `Integer`) or [`hep_hist::AxisKind::Variable`].
+///
+/// Uses row-major cell indexing (`ix * y_extent + iy`) and numerically stable Welford / West
+/// online updates matching [`hep_hist::Histogram::merge`] and `boost-histogram`. Entries with
+/// `NaN` or dropped flow on either axis are ignored; `Empty(Mean)` and `Empty(WeightedMean)`
+/// storages are automatically upgraded to dense storage.
+#[cfg(feature = "hist")]
+pub fn fill_profile_2d<F: Float, S: Float>(
+    hist: &mut hep_hist::Histogram,
+    x: &[F],
+    y: &[F],
+    samples: &[S],
+    weights: Option<&[f64]>,
+) -> Result<(), HistFillError> {
+    hist.validate()
+        .map_err(|e| HistFillError::InvalidHistogram(e.to_string()))?;
+    if hist.axes.len() != 2 {
+        return Err(HistFillError::AxisCountMismatch {
+            expected: 2,
+            actual: hist.axes.len(),
+        });
+    }
+    if x.len() != y.len() {
+        return Err(HistFillError::LengthMismatch {
+            expected: x.len(),
+            actual: y.len(),
+        });
+    }
+    if samples.len() != x.len() {
+        return Err(HistFillError::LengthMismatch {
+            expected: x.len(),
+            actual: samples.len(),
+        });
+    }
+    if let Some(ws) = weights {
+        if ws.len() != x.len() {
+            return Err(HistFillError::LengthMismatch {
+                expected: x.len(),
+                actual: ws.len(),
+            });
+        }
+    }
+    let _ = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+    let _ = ContinuousAxis::from_axis(&hist.axes[1], 1)?;
+    check_and_prepare_profile_storage(hist, weights.is_some())?;
+
+    let y_extent = hist.axes[1].extent();
+    let ax_x = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+    let ax_y = ContinuousAxis::from_axis(&hist.axes[1], 1)?;
+    let storage = &mut hist.storage;
+    accumulate_profile_cells(storage, samples, weights, |i| {
+        let ix = ax_x.cell_index(x[i].to_f64())?;
+        let iy = ax_y.cell_index(y[i].to_f64())?;
+        Some(ix * y_extent + iy)
+    });
+    Ok(())
+}
+
+/// Minimum number of entries per parallel chunk in [`fill_histogram_1d_par`] /
+/// [`fill_histogram_2d_par`]. Fixed independently of thread count so chunk boundaries and merge
+/// order are bit-for-bit deterministic across thread pools.
+#[cfg(all(feature = "hist", feature = "rayon"))]
+const HIST_PAR_MIN_CHUNK: usize = 65_536;
+
+/// Maximum number of deterministic partial histograms allocated during a parallel fill.
+#[cfg(all(feature = "hist", feature = "rayon"))]
+const HIST_PAR_MAX_CHUNKS: usize = 64;
+
+/// Deterministic memory cap (64 MiB) on partial histograms during a parallel fill.
+#[cfg(all(feature = "hist", feature = "rayon"))]
+const HIST_PAR_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Computes the deterministic chunk size for parallel histogram fills as a pure function of
+/// `(len, cells, storage_type)`, independent of hardware thread count. Returns `None` when the
+/// input is small enough (or the histogram too large) to run serially in place.
+#[cfg(all(feature = "hist", feature = "rayon"))]
+fn par_chunk_size(len: usize, cells: usize, storage_type: hep_hist::StorageType) -> Option<usize> {
+    if len <= HIST_PAR_MIN_CHUNK || cells == 0 {
+        return None;
+    }
+    let bytes_per_cell = match storage_type {
+        hep_hist::StorageType::Int | hep_hist::StorageType::Double => 8,
+        hep_hist::StorageType::Weighted => 16,
+        hep_hist::StorageType::Mean => 24,
+        hep_hist::StorageType::WeightedMean => 32,
+    };
+    let hist_bytes = cells.saturating_mul(bytes_per_cell).max(1);
+    let max_chunks = (HIST_PAR_MAX_BYTES / hist_bytes).clamp(1, HIST_PAR_MAX_CHUNKS);
+    if max_chunks <= 1 {
+        return None;
+    }
+    let chunk_size = len.div_ceil(max_chunks).max(HIST_PAR_MIN_CHUNK);
+    (chunk_size < len).then_some(chunk_size)
+}
+
+/// Deterministic chunked parallel 1D fill for [`hep_hist::Histogram`].
+///
+/// Splits `values` into fixed-size chunks (determined solely by input length and histogram shape,
+/// independent of the Rayon thread count), fills thread-local zeroed histograms in parallel, and
+/// reduces them in exact chunk order via [`hep_hist::Histogram::merge`]. This guarantees
+/// bit-for-bit deterministic outputs across thread counts and runs while matching
+/// [`fill_histogram_1d`] exactly for `Int` storage and within floating-point associativity for
+/// `Double` / `Weighted` storages.
+///
+/// Small inputs run serially in place with zero extra allocation. Pre-existing bin contents,
+/// `metadata`, and `writer_info` are preserved; `Empty` storages are upgraded to dense storage;
+/// errors leave `hist` unmodified.
+#[cfg(all(feature = "hist", feature = "rayon"))]
+pub fn fill_histogram_1d_par<F: Float>(
+    hist: &mut hep_hist::Histogram,
+    values: &[F],
+    weights: Option<&[f64]>,
+) -> Result<(), HistFillError> {
+    use rayon::prelude::*;
+
+    hist.validate()
+        .map_err(|e| HistFillError::InvalidHistogram(e.to_string()))?;
+    if hist.axes.len() != 1 {
+        return Err(HistFillError::AxisCountMismatch {
+            expected: 1,
+            actual: hist.axes.len(),
+        });
+    }
+    if let Some(ws) = weights {
+        if ws.len() != values.len() {
+            return Err(HistFillError::LengthMismatch {
+                expected: values.len(),
+                actual: ws.len(),
+            });
+        }
+    }
+    let _ = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+    let storage_type = hist.storage.storage_type();
+    check_storage_for_counts(storage_type, weights.is_some())?;
+
+    let cells = hist.cells(true);
+    let Some(chunk_size) = par_chunk_size(values.len(), cells, storage_type) else {
+        ensure_dense_storage(hist);
+        let axis = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+        accumulate_cells(
+            &mut hist.storage,
+            weights,
+            |i| axis.cell_index(values[i].to_f64()),
+            values.len(),
+        );
+        return Ok(());
+    };
+
+    let axis = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+    let n_chunks = values.len().div_ceil(chunk_size);
+    let partials: Vec<hep_hist::Histogram> = (0..n_chunks)
+        .into_par_iter()
+        .map(|chunk_idx| {
+            let start = chunk_idx * chunk_size;
+            let end = (start + chunk_size).min(values.len());
+            let mut local = hep_hist::Histogram {
+                axes: hist.axes.clone(),
+                storage: hep_hist::Storage::zeros(storage_type, cells),
+                metadata: hep_hist::Metadata::new(),
+                writer_info: hep_hist::WriterInfo::new(),
+            };
+            let chunk_weights = weights.map(|ws| &ws[start..end]);
+            accumulate_cells(
+                &mut local.storage,
+                chunk_weights,
+                |i| axis.cell_index(values[start + i].to_f64()),
+                end - start,
+            );
+            local
+        })
+        .collect();
+
+    let merged = hep_hist::Histogram::merge(std::iter::once(&*hist).chain(partials.iter()))
+        .map_err(|e| HistFillError::InvalidHistogram(e.to_string()))?;
+    *hist = merged;
+    Ok(())
+}
+
+/// Deterministic chunked parallel 2D fill for [`hep_hist::Histogram`].
+///
+/// Splits `(x, y)` into fixed-size chunks (determined solely by input length and histogram shape,
+/// independent of the Rayon thread count), fills thread-local zeroed histograms in parallel, and
+/// reduces them in exact chunk order via [`hep_hist::Histogram::merge`]. This guarantees
+/// bit-for-bit deterministic outputs across thread counts and runs while matching
+/// [`fill_histogram_2d`] exactly for `Int` storage and within floating-point associativity for
+/// `Double` / `Weighted` storages.
+///
+/// Small inputs run serially in place with zero extra allocation. Pre-existing bin contents,
+/// `metadata`, and `writer_info` are preserved; `Empty` storages are upgraded to dense storage;
+/// errors leave `hist` unmodified.
+#[cfg(all(feature = "hist", feature = "rayon"))]
+pub fn fill_histogram_2d_par<F: Float>(
+    hist: &mut hep_hist::Histogram,
+    x: &[F],
+    y: &[F],
+    weights: Option<&[f64]>,
+) -> Result<(), HistFillError> {
+    use rayon::prelude::*;
+
+    hist.validate()
+        .map_err(|e| HistFillError::InvalidHistogram(e.to_string()))?;
+    if hist.axes.len() != 2 {
+        return Err(HistFillError::AxisCountMismatch {
+            expected: 2,
+            actual: hist.axes.len(),
+        });
+    }
+    if x.len() != y.len() {
+        return Err(HistFillError::LengthMismatch {
+            expected: x.len(),
+            actual: y.len(),
+        });
+    }
+    if let Some(ws) = weights {
+        if ws.len() != x.len() {
+            return Err(HistFillError::LengthMismatch {
+                expected: x.len(),
+                actual: ws.len(),
+            });
+        }
+    }
+    let _ = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+    let _ = ContinuousAxis::from_axis(&hist.axes[1], 1)?;
+    let storage_type = hist.storage.storage_type();
+    check_storage_for_counts(storage_type, weights.is_some())?;
+
+    let cells = hist.cells(true);
+    let y_extent = hist.axes[1].extent();
+    let Some(chunk_size) = par_chunk_size(x.len(), cells, storage_type) else {
+        ensure_dense_storage(hist);
+        let ax_x = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+        let ax_y = ContinuousAxis::from_axis(&hist.axes[1], 1)?;
+        accumulate_cells(
+            &mut hist.storage,
+            weights,
+            |i| {
+                let ix = ax_x.cell_index(x[i].to_f64())?;
+                let iy = ax_y.cell_index(y[i].to_f64())?;
+                Some(ix * y_extent + iy)
+            },
+            x.len(),
+        );
+        return Ok(());
+    };
+
+    let ax_x = ContinuousAxis::from_axis(&hist.axes[0], 0)?;
+    let ax_y = ContinuousAxis::from_axis(&hist.axes[1], 1)?;
+    let n_chunks = x.len().div_ceil(chunk_size);
+    let partials: Vec<hep_hist::Histogram> = (0..n_chunks)
+        .into_par_iter()
+        .map(|chunk_idx| {
+            let start = chunk_idx * chunk_size;
+            let end = (start + chunk_size).min(x.len());
+            let mut local = hep_hist::Histogram {
+                axes: hist.axes.clone(),
+                storage: hep_hist::Storage::zeros(storage_type, cells),
+                metadata: hep_hist::Metadata::new(),
+                writer_info: hep_hist::WriterInfo::new(),
+            };
+            let chunk_weights = weights.map(|ws| &ws[start..end]);
+            accumulate_cells(
+                &mut local.storage,
+                chunk_weights,
+                |i| {
+                    let ix = ax_x.cell_index(x[start + i].to_f64())?;
+                    let iy = ax_y.cell_index(y[start + i].to_f64())?;
+                    Some(ix * y_extent + iy)
+                },
+                end - start,
+            );
+            local
+        })
+        .collect();
+
+    let merged = hep_hist::Histogram::merge(std::iter::once(&*hist).chain(partials.iter()))
+        .map_err(|e| HistFillError::InvalidHistogram(e.to_string()))?;
+    *hist = merged;
     Ok(())
 }
 
@@ -1438,34 +2158,49 @@ mod tests {
     #[cfg(feature = "hist")]
     mod hep_hist_tests {
         use super::*;
-        use hep_hist::{json, zip, Axis, AxisKind, Histogram, Storage, StorageType};
+        use hep_hist::{json, zip, Axis, Histogram, Storage, StorageType};
         use std::io::Cursor;
+
+        /// Reference unweighted sample mean & variance for test verification.
+        fn ref_mean_var(xs: &[f64]) -> (f64, f64, f64) {
+            let n = xs.len() as f64;
+            if xs.is_empty() {
+                return (0.0, 0.0, 0.0);
+            }
+            let mean = xs.iter().sum::<f64>() / n;
+            let var = if xs.len() == 1 {
+                f64::NAN
+            } else {
+                xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)
+            };
+            (n, mean, var)
+        }
+
+        /// Reference weighted sample mean & reliability-weighted variance for test verification.
+        fn ref_weighted_mean_var(xs: &[(f64, f64)]) -> (f64, f64, f64, f64) {
+            let w: f64 = xs.iter().map(|&(_, wi)| wi).sum();
+            let w2: f64 = xs.iter().map(|&(_, wi)| wi * wi).sum();
+            if w == 0.0 {
+                return (0.0, w2, 0.0, f64::NAN);
+            }
+            let mean = xs.iter().map(|&(xi, wi)| wi * xi).sum::<f64>() / w;
+            let m2: f64 = xs.iter().map(|&(xi, wi)| wi * (xi - mean).powi(2)).sum();
+            let d = (w * w - w2) / w;
+            let var = if d > 0.0 { m2 / d } else { f64::NAN };
+            (w, w2, mean, var)
+        }
 
         #[test]
         fn fill_1d_regular_variable_flow_flags_and_circular() {
             // Regular with flow bins disabled
-            let axis_no_flow = Axis::new(AxisKind::Regular {
-                bins: 3,
-                lower: 0.0,
-                upper: 3.0,
-                underflow: false,
-                overflow: false,
-                circular: false,
-            });
+            let axis_no_flow = Axis::regular(3, 0.0, 3.0).without_flow();
             let mut h = Histogram::zeros(vec![axis_no_flow], StorageType::Int).unwrap();
             fill_histogram_1d(&mut h, &[-5.0, 0.0, 1.2, 2.9, 3.0, f64::NAN], None).unwrap();
-            assert_eq!(h.values(true), vec![1.0, 1.0, 1.0]);
+            assert_eq!(h.int_values(true).unwrap(), vec![1, 1, 1]);
 
             // Circular phi axis [-pi, pi) with no flow bins
             let pi = std::f64::consts::PI;
-            let phi_axis = Axis::new(AxisKind::Regular {
-                bins: 4,
-                lower: -pi,
-                upper: pi,
-                underflow: false,
-                overflow: false,
-                circular: true,
-            });
+            let phi_axis = Axis::regular(4, -pi, pi).without_flow().with_circular(true);
             let mut h_phi = Histogram::zeros(vec![phi_axis], StorageType::Double).unwrap();
             // (-pi).next_down() wraps to last bin (bin 3); +pi wraps to bin 0; 3*pi/2 wraps to -pi/2 (bin 1)
             fill_histogram_1d(
@@ -1486,46 +2221,29 @@ mod tests {
             assert_eq!(h_phi.values(true), vec![2.0, 7.0, 0.0, 1.0]);
 
             // Tiny negative offset below 0.0 where (-1e-20_f64).rem_euclid(1.0) == 1.0 rounds to span
-            let unit_circ = Axis::new(AxisKind::Regular {
-                bins: 4,
-                lower: 0.0,
-                upper: 1.0,
-                underflow: false,
-                overflow: false,
-                circular: true,
-            });
+            let unit_circ = Axis::regular(4, 0.0, 1.0)
+                .without_flow()
+                .with_circular(true);
             let mut h_unit = Histogram::zeros(vec![unit_circ], StorageType::Int).unwrap();
             fill_histogram_1d(&mut h_unit, &[-1e-20, 0.0, 1.0, 1.75], None).unwrap();
             // -1e-20 -> bin 3, 0.0 -> bin 0, 1.0 -> bin 0, 1.75 -> bin 3
-            assert_eq!(h_unit.values(true), vec![2.0, 0.0, 0.0, 2.0]);
+            assert_eq!(h_unit.int_values(true).unwrap(), vec![2, 0, 0, 2]);
 
             // Integer regular axis & reversed regular axis (upper < lower, allowed by boost-histogram)
             let mut h_int_axis =
                 Histogram::zeros(vec![Axis::integer(-2, 2)], StorageType::Int).unwrap();
             fill_histogram_1d(&mut h_int_axis, &[-3.0, -2.0, -0.5, 1.9, 2.0], None).unwrap();
             // underflow: -3, bin[-2,-1): -2, bin[-1,0): -0.5, bin[0,1): none, bin[1,2): 1.9, overflow: 2
-            assert_eq!(h_int_axis.values(true), vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.0]);
+            assert_eq!(h_int_axis.int_values(true).unwrap(), vec![1, 1, 1, 0, 1, 1]);
 
-            let rev_axis = Axis::new(AxisKind::Regular {
-                bins: 2,
-                lower: 10.0,
-                upper: 0.0,
-                underflow: true,
-                overflow: true,
-                circular: false,
-            });
+            let rev_axis = Axis::regular(2, 10.0, 0.0);
             let mut h_rev = Histogram::zeros(vec![rev_axis], StorageType::Int).unwrap();
             fill_histogram_1d(&mut h_rev, &[11.0, 10.0, 7.0, 5.0, 0.0, -1.0], None).unwrap();
             // underflow (>10): 11; bin0 (10..5]: 10, 7; bin1 (5..0]: 5; overflow (<=0): 0, -1
-            assert_eq!(h_rev.values(true), vec![1.0, 2.0, 1.0, 2.0]);
+            assert_eq!(h_rev.int_values(true).unwrap(), vec![1, 2, 1, 2]);
 
             // Variable circular axis with flow bins enabled (for +-inf)
-            let var_circ = Axis::new(AxisKind::Variable {
-                edges: vec![0.0, 1.0, 4.0],
-                underflow: true,
-                overflow: true,
-                circular: true,
-            });
+            let var_circ = Axis::variable([0.0, 1.0, 4.0]).with_circular(true);
             let mut h_vc = Histogram::zeros(vec![var_circ], StorageType::Weighted).unwrap();
             fill_histogram_1d(
                 &mut h_vc,
@@ -1539,17 +2257,110 @@ mod tests {
         }
 
         #[test]
+        fn zero_bin_integer_axis_and_invalid_zero_bin_regular_axes() {
+            // Valid zero-bin Integer(3, 3): 0 interior bins, 2 flow bins (<3 underflow, >=3 overflow).
+            let mut h_both =
+                Histogram::new(vec![Axis::integer(3, 3)], Storage::Empty(StorageType::Int))
+                    .unwrap();
+            fill_histogram_1d(
+                &mut h_both,
+                &[
+                    f64::NEG_INFINITY,
+                    2.0,
+                    2.9,
+                    3.0,
+                    5.0,
+                    f64::INFINITY,
+                    f64::NAN,
+                ],
+                None,
+            )
+            .unwrap();
+            assert_eq!(h_both.int_values(true).unwrap(), vec![3, 3]);
+            assert_eq!(h_both.int_values(false).unwrap(), Vec::<i64>::new());
+
+            // Underflow-only and overflow-only Integer(3, 3).
+            let mut h_uf = Histogram::zeros(
+                vec![Axis::integer(3, 3).with_overflow(false)],
+                StorageType::Int,
+            )
+            .unwrap();
+            fill_histogram_1d(&mut h_uf, &[1.0, 3.0, 4.0, f64::NAN], None).unwrap();
+            assert_eq!(h_uf.int_values(true).unwrap(), vec![1]);
+
+            let mut h_of = Histogram::zeros(
+                vec![Axis::integer(3, 3).with_underflow(false)],
+                StorageType::Int,
+            )
+            .unwrap();
+            fill_histogram_1d(&mut h_of, &[1.0, 3.0, 4.0, f64::NAN], None).unwrap();
+            assert_eq!(h_of.int_values(true).unwrap(), vec![2]);
+
+            // Flowless Integer(3, 3) has 0 cells; filling drops all entries cleanly without panicking.
+            let mut h_zero_cells = Histogram::new(
+                vec![Axis::integer(3, 3).without_flow()],
+                Storage::Empty(StorageType::Weighted),
+            )
+            .unwrap();
+            fill_histogram_1d(&mut h_zero_cells, &[1.0, 3.0, 5.0], Some(&[1.0, 2.0, 3.0])).unwrap();
+            assert!(!h_zero_cells.storage.is_empty());
+            assert_eq!(h_zero_cells.values(true), Vec::<f64>::new());
+
+            // Circular zero-bin Integer(3, 3) must not panic or divide by zero.
+            let mut h_circ = Histogram::zeros(
+                vec![Axis::integer(3, 3).with_circular(true)],
+                StorageType::Int,
+            )
+            .unwrap();
+            fill_histogram_1d(&mut h_circ, &[2.0, 3.0, 10.0, f64::NAN], None).unwrap();
+            assert_eq!(h_circ.int_values(true).unwrap(), vec![1, 2]);
+
+            // 2D histogram containing a zero-bin Integer(3, 3) axis.
+            let mut h_2d = Histogram::zeros(
+                vec![
+                    Axis::integer(3, 3),
+                    Axis::regular(2, 0.0, 2.0).without_flow(),
+                ],
+                StorageType::Int,
+            )
+            .unwrap();
+            fill_histogram_2d(&mut h_2d, &[2.0, 3.0, 4.0], &[0.5, 1.5, 0.2], None).unwrap();
+            // shape(true) = [2, 2]: (0,0)=1, (0,1)=0, (1,0)=1, (1,1)=1
+            assert_eq!(h_2d.int_values(true).unwrap(), vec![1, 0, 1, 1]);
+
+            // Invalid Integer(5, 3) and non-Integer bins == 0 regular axes fail cleanly.
+            let mut bad_int = Histogram {
+                axes: vec![Axis::integer(5, 3)],
+                storage: Storage::Empty(StorageType::Int),
+                metadata: hep_hist::Metadata::new(),
+                writer_info: hep_hist::WriterInfo::new(),
+            };
+            assert!(matches!(
+                fill_histogram_1d(&mut bad_int, &[4.0], None),
+                Err(HistFillError::InvalidHistogram(_))
+            ));
+            assert!(bad_int.storage.is_empty());
+
+            let mut bad_reg = Histogram {
+                axes: vec![Axis::regular(0, 0.0, 1.0)],
+                storage: Storage::Empty(StorageType::Double),
+                metadata: hep_hist::Metadata::new(),
+                writer_info: hep_hist::WriterInfo::new(),
+            };
+            assert!(matches!(
+                fill_histogram_1d(&mut bad_reg, &[0.5], None),
+                Err(HistFillError::InvalidHistogram(_))
+            ));
+            assert!(bad_reg.storage.is_empty());
+        }
+
+        #[test]
         fn fill_2d_mixed_axes_and_empty_storage_upgrade() {
             // Empty(Weighted) storage automatically upgrades to dense zeros on fill!
             let mut h = Histogram::new(
                 vec![
                     Axis::regular(2, 0.0, 2.0),
-                    Axis::new(AxisKind::Variable {
-                        edges: vec![0.0, 10.0, 50.0],
-                        underflow: false,
-                        overflow: true,
-                        circular: false,
-                    }),
+                    Axis::variable([0.0, 10.0, 50.0]).with_underflow(false),
                 ],
                 Storage::Empty(StorageType::Weighted),
             )
@@ -1578,7 +2389,52 @@ mod tests {
         }
 
         #[test]
-        fn fill_category_int_and_bool() {
+        fn fill_category_str_category_int_and_bool() {
+            // CategoryStr with flow enabled and Empty storage upgrade (accepting &[&str] and &[String])
+            let mut h_str = Histogram::new(
+                vec![Axis::category_str(["ee", "mumu", "emu"])],
+                Storage::Empty(StorageType::Weighted),
+            )
+            .unwrap();
+            fill_histogram_category_str(
+                &mut h_str,
+                &["mumu", "ee", "tau", "mumu"],
+                Some(&[1.5, 2.0, 0.5, 2.5]),
+            )
+            .unwrap();
+            let owned = vec!["emu".to_string(), "ee".to_string()];
+            fill_histogram_category_str(&mut h_str, &owned, Some(&[3.0, 1.0])).unwrap();
+            // [ee: 2+1=3 (var 4+1=5), mumu: 1.5+2.5=4 (var 2.25+6.25=8.5), emu: 3 (var 9), flow(tau): 0.5 (var 0.25)]
+            assert_eq!(h_str.values(true), vec![3.0, 4.0, 3.0, 0.5]);
+            assert_eq!(h_str.variances(true).unwrap(), vec![5.0, 8.5, 9.0, 0.25]);
+
+            // CategoryStr without flow drops unknown categories
+            let mut h_str_noflow = Histogram::zeros(
+                vec![Axis::category_str(["sig", "bkg"]).without_flow()],
+                StorageType::Int,
+            )
+            .unwrap();
+            fill_histogram_category_str(&mut h_str_noflow, &["sig", "other", "bkg", "sig"], None)
+                .unwrap();
+            assert_eq!(h_str_noflow.int_values(true).unwrap(), vec![2, 1]);
+
+            // Empty CategoryStr with and without flow
+            let mut h_str_empty_flow =
+                Histogram::zeros(vec![Axis::category_str::<&str>([])], StorageType::Int).unwrap();
+            fill_histogram_category_str(&mut h_str_empty_flow, &["a", "b"], None).unwrap();
+            assert_eq!(h_str_empty_flow.int_values(true).unwrap(), vec![2]);
+
+            let mut h_str_empty_noflow = Histogram::zeros(
+                vec![Axis::category_str::<&str>([]).without_flow()],
+                StorageType::Int,
+            )
+            .unwrap();
+            fill_histogram_category_str(&mut h_str_empty_noflow, &["a", "b"], None).unwrap();
+            assert_eq!(
+                h_str_empty_noflow.int_values(true).unwrap(),
+                Vec::<i64>::new()
+            );
+
             // Unsorted category_int with flow enabled
             let mut h_cat = Histogram::zeros(
                 vec![Axis::category_int([211, -13, 13])],
@@ -1597,15 +2453,12 @@ mod tests {
 
             // CategoryInt without flow drops unknown categories
             let mut h_noflow = Histogram::zeros(
-                vec![Axis::new(AxisKind::CategoryInt {
-                    categories: vec![1, 2],
-                    flow: false,
-                })],
+                vec![Axis::category_int([1, 2]).without_flow()],
                 StorageType::Int,
             )
             .unwrap();
             fill_histogram_category_int(&mut h_noflow, &[1, 99, 2, 1], None).unwrap();
-            assert_eq!(h_noflow.values(true), vec![2.0, 1.0]);
+            assert_eq!(h_noflow.int_values(true).unwrap(), vec![2, 1]);
 
             // Boolean axis
             let mut h_bool =
@@ -1621,6 +2474,247 @@ mod tests {
         }
 
         #[test]
+        fn fill_profile_1d_mean_and_weighted_mean_and_merge_parity() {
+            // 1. Mean profile (Empty upgrade, 0-fill, 1-fill NaN var, multi-fill, huge offset stability, NaN coord ignored)
+            let ax = Axis::regular(4, 0.0, 4.0).without_flow();
+            let mut p_mean =
+                Histogram::new(vec![ax.clone()], Storage::Empty(StorageType::Mean)).unwrap();
+            // bin 0: empty
+            // bin 1: single sample [42.0] -> var NaN
+            // bin 2: [10.0, 12.0, 14.0, 16.0]
+            // bin 3: huge-offset [1e9 + 1, 1e9 + 2, 1e9 + 3] -> var = 1.0 (catastrophic cancellation test)
+            let xs = [1.5_f32, 2.5, 2.5, 2.5, 2.5, 3.5, 3.5, 3.5, f32::NAN, -5.0];
+            let ys = [
+                42.0_f64,
+                10.0,
+                12.0,
+                14.0,
+                16.0,
+                1e9 + 1.0,
+                1e9 + 2.0,
+                1e9 + 3.0,
+                999.0,
+                888.0,
+            ];
+            fill_profile_1d(&mut p_mean, &xs, &ys, None).unwrap();
+
+            let expected_groups: [&[f64]; 4] = [
+                &[],
+                &[42.0],
+                &[10.0, 12.0, 14.0, 16.0],
+                &[1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0],
+            ];
+            let counts = p_mean.counts(true).unwrap();
+            let means = p_mean.values(true);
+            let vars = p_mean.variances(true).unwrap();
+            for i in 0..4 {
+                let (ec, em, ev) = ref_mean_var(expected_groups[i]);
+                assert_eq!(counts[i], ec, "mean bin {i} count");
+                assert!((means[i] - em).abs() < 1e-12, "mean bin {i} mean");
+                if ev.is_nan() {
+                    assert!(vars[i].is_nan(), "mean bin {i} expected NaN");
+                } else {
+                    assert!((vars[i] - ev).abs() < 1e-12, "mean bin {i} var");
+                }
+            }
+
+            // Streaming two batches on the same Mean histogram matches single-batch fill,
+            // and splitting into two histograms + Histogram::merge matches too!
+            let mut p_stream = Histogram::zeros(vec![ax.clone()], StorageType::Mean).unwrap();
+            fill_profile_1d(&mut p_stream, &xs[..4], &ys[..4], None).unwrap();
+            fill_profile_1d(&mut p_stream, &xs[4..], &ys[4..], None).unwrap();
+
+            let mut p_a = Histogram::zeros(vec![ax.clone()], StorageType::Mean).unwrap();
+            let mut p_b = Histogram::zeros(vec![ax.clone()], StorageType::Mean).unwrap();
+            fill_profile_1d(&mut p_a, &xs[..4], &ys[..4], None).unwrap();
+            fill_profile_1d(&mut p_b, &xs[4..], &ys[4..], None).unwrap();
+            let p_merged = p_a.add(&p_b).unwrap();
+
+            for other in [&p_stream, &p_merged] {
+                assert_eq!(other.counts(true).unwrap(), counts);
+                for i in 0..4 {
+                    assert!((other.values(true)[i] - means[i]).abs() < 1e-11);
+                    let ov = other.variances(true).unwrap()[i];
+                    if vars[i].is_nan() {
+                        assert!(ov.is_nan());
+                    } else {
+                        assert!((ov - vars[i]).abs() < 1e-11);
+                    }
+                }
+            }
+
+            // 2. WeightedMean profile with non-dyadic weights (0.1, 0.3, 0.7), zero weight, and Empty upgrade
+            let mut p_wm =
+                Histogram::new(vec![ax.clone()], Storage::Empty(StorageType::WeightedMean))
+                    .unwrap();
+            // bin 0: empty (only gets a zero-weight fill -> stays empty with NaN variance!)
+            // bin 1: single non-dyadic fill (10.0, 0.3) -> denom = (0.3^2 - 0.09)/0.3 == 0 -> NaN var!
+            // bin 2: [(10.0, 0.3), (20.0, 0.3)] -> equal weights, var = 50.0
+            // bin 3: [(1.0, 0.1), (4.0, 0.3), (9.0, 0.7), (15.0, 1.1)]
+            let wxs = [0.5, 1.5, 2.5, 2.5, 3.5, 3.5, 3.5, 3.5, f64::NAN];
+            let wys = [99.0, 10.0, 10.0, 20.0, 1.0, 4.0, 9.0, 15.0, 123.0];
+            let wws = [0.0, 0.3, 0.3, 0.3, 0.1, 0.3, 0.7, 1.1, 5.0];
+            fill_profile_1d(&mut p_wm, &wxs, &wys, Some(&wws)).unwrap();
+
+            let wm_groups: [&[(f64, f64)]; 4] = [
+                &[],
+                &[(10.0, 0.3)],
+                &[(10.0, 0.3), (20.0, 0.3)],
+                &[(1.0, 0.1), (4.0, 0.3), (9.0, 0.7), (15.0, 1.1)],
+            ];
+            let sw = p_wm.sum_of_weights(true).unwrap();
+            let sw2 = p_wm.sum_of_weights_squared(true).unwrap();
+            let wm = p_wm.values(true);
+            let wv = p_wm.variances(true).unwrap();
+            for i in 0..4 {
+                let (ew, ew2, em, ev) = ref_weighted_mean_var(wm_groups[i]);
+                assert!((sw[i] - ew).abs() < 1e-12, "wm bin {i} w");
+                assert!((sw2[i] - ew2).abs() < 1e-12, "wm bin {i} w2");
+                assert!((wm[i] - em).abs() < 1e-12, "wm bin {i} mean");
+                if ev.is_nan() {
+                    assert!(wv[i].is_nan(), "wm bin {i} expected NaN, got {}", wv[i]);
+                } else {
+                    assert!((wv[i] - ev).abs() < 1e-12, "wm bin {i} var");
+                }
+            }
+
+            // Streaming + Histogram::merge parity for WeightedMean
+            let mut wm_stream =
+                Histogram::zeros(vec![ax.clone()], StorageType::WeightedMean).unwrap();
+            fill_profile_1d(&mut wm_stream, &wxs[..5], &wys[..5], Some(&wws[..5])).unwrap();
+            fill_profile_1d(&mut wm_stream, &wxs[5..], &wys[5..], Some(&wws[5..])).unwrap();
+
+            let mut wm_a = Histogram::zeros(vec![ax.clone()], StorageType::WeightedMean).unwrap();
+            let mut wm_b = Histogram::zeros(vec![ax.clone()], StorageType::WeightedMean).unwrap();
+            fill_profile_1d(&mut wm_a, &wxs[..5], &wys[..5], Some(&wws[..5])).unwrap();
+            fill_profile_1d(&mut wm_b, &wxs[5..], &wys[5..], Some(&wws[5..])).unwrap();
+            let wm_merged = wm_a.add(&wm_b).unwrap();
+
+            for other in [&wm_stream, &wm_merged] {
+                for i in 0..4 {
+                    assert!((other.sum_of_weights(true).unwrap()[i] - sw[i]).abs() < 1e-12);
+                    assert!(
+                        (other.sum_of_weights_squared(true).unwrap()[i] - sw2[i]).abs() < 1e-12
+                    );
+                    assert!((other.values(true)[i] - wm[i]).abs() < 1e-12);
+                    let ov = other.variances(true).unwrap()[i];
+                    if wv[i].is_nan() {
+                        assert!(ov.is_nan());
+                    } else {
+                        assert!((ov - wv[i]).abs() < 1e-11);
+                    }
+                }
+            }
+
+            // WeightedMean with weights == None uses unit weight 1.0 and matches Mean.
+            let mut wm_unweighted =
+                Histogram::zeros(vec![ax.clone()], StorageType::WeightedMean).unwrap();
+            fill_profile_1d(&mut wm_unweighted, &xs, &ys, None).unwrap();
+            assert_eq!(wm_unweighted.sum_of_weights(true).unwrap(), counts);
+            assert_eq!(wm_unweighted.sum_of_weights_squared(true).unwrap(), counts);
+            for i in 0..4 {
+                assert!((wm_unweighted.values(true)[i] - means[i]).abs() < 1e-12);
+                let uv = wm_unweighted.variances(true).unwrap()[i];
+                if i == 0 || vars[i].is_nan() {
+                    assert!(uv.is_nan());
+                } else {
+                    assert!((uv - vars[i]).abs() < 1e-12);
+                }
+            }
+
+            // Cancelling weights (+1.0 then -1.0 -> W == 0) yields mean 0.0 and NaN variance without panic.
+            let mut wm_cancel = Histogram::zeros(
+                vec![Axis::regular(1, 0.0, 1.0).without_flow()],
+                StorageType::WeightedMean,
+            )
+            .unwrap();
+            fill_profile_1d(
+                &mut wm_cancel,
+                &[0.5, 0.5],
+                &[10.0, 20.0],
+                Some(&[1.0, -1.0]),
+            )
+            .unwrap();
+            assert_eq!(wm_cancel.sum_of_weights(true).unwrap(), vec![0.0]);
+            assert_eq!(wm_cancel.sum_of_weights_squared(true).unwrap(), vec![2.0]);
+            assert_eq!(wm_cancel.values(true), vec![0.0]);
+            assert!(wm_cancel.variances(true).unwrap()[0].is_nan());
+        }
+
+        #[test]
+        fn fill_profile_2d_and_sparse_batch_path_preserves_untouched_cells() {
+            // 2D mixed Regular x Variable WeightedMean profile
+            let mut p2d = Histogram::new(
+                vec![
+                    Axis::regular(2, 0.0, 2.0).without_flow(),
+                    Axis::variable([0.0, 10.0, 50.0]).with_underflow(false),
+                ],
+                Storage::Empty(StorageType::WeightedMean),
+            )
+            .unwrap();
+            // shape(true) = [2, 3] => 6 cells
+            fill_profile_2d(
+                &mut p2d,
+                &[0.5_f32, 0.5, 1.5, 1.5, 1.5],
+                &[5.0_f32, 8.0, 20.0, 60.0, -1.0],
+                &[10.0_f64, 20.0, 7.0, 3.0, 99.0],
+                Some(&[0.5, 1.5, 2.0, 4.0, 1.0]),
+            )
+            .unwrap();
+            // (0.5, 5) & (0.5, 8) -> cell (0, 0): [(10, 0.5), (20, 1.5)]
+            let c00 = p2d.position(&[0, 0], true).unwrap();
+            let (ew, ew2, em, ev) = ref_weighted_mean_var(&[(10.0, 0.5), (20.0, 1.5)]);
+            assert!((p2d.sum_of_weights(true).unwrap()[c00] - ew).abs() < 1e-12);
+            assert!((p2d.sum_of_weights_squared(true).unwrap()[c00] - ew2).abs() < 1e-12);
+            assert!((p2d.values(true)[c00] - em).abs() < 1e-12);
+            assert!((p2d.variances(true).unwrap()[c00] - ev).abs() < 1e-12);
+            // (1.5, 20) -> cell (1, 1): single fill (7, 2) -> mean=7, var=NaN
+            let c11 = p2d.position(&[1, 1], true).unwrap();
+            assert_eq!(p2d.values(true)[c11], 7.0);
+            assert!(p2d.variances(true).unwrap()[c11].is_nan());
+            // (1.5, -1) dropped by y underflow=false; (1.5, 60) -> cell (1, 2): single fill (3, 4)
+            let c12 = p2d.position(&[1, 2], true).unwrap();
+            assert_eq!(p2d.values(true)[c12], 3.0);
+            assert!(p2d.variances(true).unwrap()[c12].is_nan());
+
+            // Sparse batch (`len * 4 < cells`) into a larger Mean & WeightedMean profile must
+            // exercise the HashMap path and match the dense path bit-for-bit while preserving untouched cells.
+            let big_ax = Axis::regular(100, 0.0, 100.0).without_flow();
+            let mut p_sparse = Histogram::zeros(vec![big_ax.clone()], StorageType::Mean).unwrap();
+            fill_profile_1d(
+                &mut p_sparse,
+                &[10.5, 10.5, 10.5, 50.5],
+                &[2.0, 4.0, 6.0, 9.0],
+                None,
+            )
+            .unwrap();
+            assert_eq!(p_sparse.counts(true).unwrap()[10], 3.0);
+            assert_eq!(p_sparse.values(true)[10], 4.0);
+            assert_eq!(p_sparse.variances(true).unwrap()[10], 4.0);
+            assert_eq!(p_sparse.counts(true).unwrap()[50], 1.0);
+            assert_eq!(p_sparse.values(true)[50], 9.0);
+            assert!(p_sparse.variances(true).unwrap()[50].is_nan());
+            assert_eq!(p_sparse.variances(true).unwrap()[0], 0.0); // untouched empty cell
+
+            let mut p_wm_sparse =
+                Histogram::zeros(vec![big_ax], StorageType::WeightedMean).unwrap();
+            fill_profile_1d(
+                &mut p_wm_sparse,
+                &[25.5, 25.5, 75.5],
+                &[10.0, 20.0, 5.0],
+                Some(&[0.3, 0.7, 0.2]),
+            )
+            .unwrap();
+            let (ew, ew2, em, ev) = ref_weighted_mean_var(&[(10.0, 0.3), (20.0, 0.7)]);
+            assert!((p_wm_sparse.sum_of_weights(true).unwrap()[25] - ew).abs() < 1e-12);
+            assert!((p_wm_sparse.sum_of_weights_squared(true).unwrap()[25] - ew2).abs() < 1e-12);
+            assert!((p_wm_sparse.values(true)[25] - em).abs() < 1e-12);
+            assert!((p_wm_sparse.variances(true).unwrap()[25] - ev).abs() < 1e-12);
+            assert_eq!(p_wm_sparse.values(true)[75], 5.0);
+            assert!(p_wm_sparse.variances(true).unwrap()[75].is_nan());
+        }
+
+        #[test]
         fn error_cases_do_not_mutate_histogram() {
             let mut h_int = Histogram::new(
                 vec![Axis::regular(3, 0.0, 3.0)],
@@ -1632,12 +2726,62 @@ mod tests {
             // Storage was not upgraded on error!
             assert_eq!(h_int.storage, Storage::Empty(StorageType::Int));
 
-            let mut h_mean =
-                Histogram::zeros(vec![Axis::regular(2, 0.0, 2.0)], StorageType::Mean).unwrap();
+            let mut h_mean = Histogram::new(
+                vec![Axis::regular(2, 0.0, 2.0)],
+                Storage::Empty(StorageType::Mean),
+            )
+            .unwrap();
             assert!(matches!(
                 fill_histogram_1d(&mut h_mean, &[0.5], None),
                 Err(HistFillError::UnsupportedStorage { .. })
             ));
+            assert!(h_mean.storage.is_empty());
+
+            // Weighted profile fill into Mean storage rejected without mutating Empty storage.
+            assert!(matches!(
+                fill_profile_1d(&mut h_mean, &[0.5], &[1.0], Some(&[2.0])),
+                Err(HistFillError::UnsupportedStorage { .. })
+            ));
+            assert!(h_mean.storage.is_empty());
+
+            // Profile fill into Int / Double / Weighted rejected without mutating Empty storage.
+            assert!(matches!(
+                fill_profile_1d(&mut h_int, &[0.5], &[1.0], None),
+                Err(HistFillError::UnsupportedStorage { .. })
+            ));
+            assert!(h_int.storage.is_empty());
+
+            // Profile sample length mismatch.
+            assert!(matches!(
+                fill_profile_1d(&mut h_mean, &[0.5, 1.5], &[1.0], None),
+                Err(HistFillError::LengthMismatch {
+                    expected: 2,
+                    actual: 1
+                })
+            ));
+            assert!(h_mean.storage.is_empty());
+
+            // 2D profile length and axis count mismatches.
+            assert!(matches!(
+                fill_profile_2d(&mut h_mean, &[0.5], &[0.5], &[1.0], None),
+                Err(HistFillError::AxisCountMismatch {
+                    expected: 2,
+                    actual: 1
+                })
+            ));
+            let mut h_prof2 = Histogram::new(
+                vec![Axis::regular(2, 0.0, 2.0), Axis::regular(2, 0.0, 2.0)],
+                Storage::Empty(StorageType::WeightedMean),
+            )
+            .unwrap();
+            assert!(matches!(
+                fill_profile_2d(&mut h_prof2, &[0.5, 1.0], &[0.5, 1.0], &[1.0], None),
+                Err(HistFillError::LengthMismatch {
+                    expected: 2,
+                    actual: 1
+                })
+            ));
+            assert!(h_prof2.storage.is_empty());
 
             assert!(matches!(
                 fill_histogram_2d(&mut h_int, &[1.0], &[1.0], None),
@@ -1655,6 +2799,15 @@ mod tests {
                 })
             ));
 
+            assert!(matches!(
+                fill_histogram_category_str(&mut h_int, &["a"], None),
+                Err(HistFillError::UnsupportedAxis {
+                    axis: 0,
+                    kind: "regular"
+                })
+            ));
+            assert!(h_int.storage.is_empty());
+
             let mut h_bool = Histogram::zeros(vec![Axis::boolean()], StorageType::Double).unwrap();
             assert!(matches!(
                 fill_histogram_bool(&mut h_bool, &[true, false], Some(&[1.0])),
@@ -1665,11 +2818,126 @@ mod tests {
             ));
         }
 
+        #[cfg(feature = "rayon")]
         #[test]
-        fn round_trip_filled_histogram_through_json_and_zip() {
+        fn parallel_1d_and_2d_fills_are_deterministic_and_match_serial() {
+            // Deterministic synthetic dataset exceeding HIST_PAR_MIN_CHUNK (65_536) to exercise
+            // multi-chunk parallel filling + Histogram::merge.
+            let n = 160_000usize;
+            let mut xs = Vec::with_capacity(n);
+            let mut ys = Vec::with_capacity(n);
+            let mut ws = Vec::with_capacity(n);
+            for i in 0..n {
+                let u = ((i.wrapping_mul(2_654_435_761) >> 8) & 0xffff) as f64 / 65536.0;
+                let v = ((i.wrapping_mul(1_597_334_677) >> 8) & 0xffff) as f64 / 65536.0;
+                xs.push(if i % 997 == 0 {
+                    f64::NAN
+                } else {
+                    u * 120.0 - 10.0
+                });
+                ys.push(if i % 1009 == 0 {
+                    f64::NAN
+                } else {
+                    v * 3.0 - 0.3
+                });
+                ws.push(0.1 + 0.3 * ((i % 7) as f64));
+            }
+
+            // 1D Int: exact match with serial fill_histogram_1d + metadata/pre-fill preservation.
+            let ax1 = Axis::regular(20, 0.0, 100.0).with_metadata("name", "pt");
+            let mut h1_ser = Histogram::zeros(vec![ax1.clone()], StorageType::Int)
+                .unwrap()
+                .with_metadata("label", "jets");
+            fill_histogram_1d(&mut h1_ser, &[5.0, 25.0], None).unwrap(); // pre-existing counts
+            let mut h1_par = h1_ser.clone();
+            fill_histogram_1d(&mut h1_ser, &xs, None).unwrap();
+            fill_histogram_1d_par(&mut h1_par, &xs, None).unwrap();
+            assert!(h1_par.eq_bits(&h1_ser));
+            assert_eq!(h1_par.label(), Some("jets"));
+
+            // 1D Weighted with Empty upgrade: bit-for-bit identical across 1-thread and 4-thread pools!
+            let make_empty_1d = || {
+                Histogram::new(vec![ax1.clone()], Storage::Empty(StorageType::Weighted))
+                    .unwrap()
+                    .with_metadata("name", "pt_w")
+            };
+            let pool1 = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let pool4 = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap();
+            let mut h1_t1 = make_empty_1d();
+            let mut h1_t4 = make_empty_1d();
+            pool1.install(|| fill_histogram_1d_par(&mut h1_t1, &xs, Some(&ws)).unwrap());
+            pool4.install(|| fill_histogram_1d_par(&mut h1_t4, &xs, Some(&ws)).unwrap());
+            assert!(h1_t1.eq_bits(&h1_t4));
+            assert_eq!(h1_t4.name(), Some("pt_w"));
+
+            let mut h1_wser = make_empty_1d();
+            fill_histogram_1d(&mut h1_wser, &xs, Some(&ws)).unwrap();
+            for (a, b) in h1_t4.values(true).iter().zip(h1_wser.values(true)) {
+                assert!((a - b).abs() <= 1e-10 * b.abs().max(1.0));
+            }
+            for (a, b) in h1_t4
+                .variances(true)
+                .unwrap()
+                .iter()
+                .zip(h1_wser.variances(true).unwrap())
+            {
+                assert!((a - b).abs() <= 1e-10 * b.abs().max(1.0));
+            }
+
+            // 2D Mixed Regular x Variable Weighted: bit-for-bit identical across thread counts & matches serial!
+            let ax2_x = Axis::regular(10, 0.0, 100.0);
+            let ax2_y = Axis::variable([0.0, 0.8, 1.6, 2.4]).with_underflow(false);
+            let make_empty_2d = || {
+                Histogram::new(
+                    vec![ax2_x.clone(), ax2_y.clone()],
+                    Storage::Empty(StorageType::Weighted),
+                )
+                .unwrap()
+            };
+            let mut h2_t1 = make_empty_2d();
+            let mut h2_t4 = make_empty_2d();
+            pool1.install(|| fill_histogram_2d_par(&mut h2_t1, &xs, &ys, Some(&ws)).unwrap());
+            pool4.install(|| fill_histogram_2d_par(&mut h2_t4, &xs, &ys, Some(&ws)).unwrap());
+            assert!(h2_t1.eq_bits(&h2_t4));
+
+            let mut h2_ser = make_empty_2d();
+            fill_histogram_2d(&mut h2_ser, &xs, &ys, Some(&ws)).unwrap();
+            for (a, b) in h2_t4.values(true).iter().zip(h2_ser.values(true)) {
+                assert!((a - b).abs() <= 1e-10 * b.abs().max(1.0));
+            }
+
+            // Small-input serial fallback & Int overflow caught cleanly by Histogram::merge without mutation.
+            let mut h_small = make_empty_1d();
+            fill_histogram_1d_par(&mut h_small, &[10.0, 20.0], Some(&[1.0, 2.0])).unwrap();
+            assert!(!h_small.storage.is_empty());
+            assert_eq!(h_small.values(true).iter().sum::<f64>(), 3.0);
+
+            let mut h_overflow = Histogram::new(
+                vec![Axis::regular(1, 0.0, 1.0).without_flow()],
+                Storage::Int {
+                    values: vec![i64::MAX],
+                },
+            )
+            .unwrap();
+            let ones = vec![0.5_f64; HIST_PAR_MIN_CHUNK + 10];
+            assert!(matches!(
+                fill_histogram_1d_par(&mut h_overflow, &ones, None),
+                Err(HistFillError::InvalidHistogram(_))
+            ));
+            assert_eq!(h_overflow.int_values(true).unwrap(), vec![i64::MAX]);
+        }
+
+        #[test]
+        fn round_trip_filled_histogram_through_json_sparse_and_deflated_zip() {
             let mut h = Histogram::zeros(
                 vec![
-                    Axis::regular(5, 0.0, 100.0).with_metadata("name", "pt"),
+                    Axis::regular(20, 0.0, 100.0).with_metadata("name", "pt"),
                     Axis::variable([0.0, 1.2, 2.4]).with_metadata("name", "abs_eta"),
                 ],
                 StorageType::Weighted,
@@ -1685,17 +2953,56 @@ mod tests {
             )
             .unwrap();
 
-            // JSON round-trip
-            let json_text = json::to_string(&h).unwrap();
-            let from_json = json::from_str(&json_text).unwrap();
-            assert_eq!(from_json, h);
+            // Dense JSON & sparse JSON round-trip
+            let json_dense = json::to_string(&h).unwrap();
+            let json_sparse = json::to_string_sparse(&h).unwrap();
+            assert!(json_sparse.contains("\"index\""));
+            assert!(json_sparse.len() < json_dense.len());
+            assert!(json::from_str(&json_dense).unwrap().eq_bits(&h));
+            assert!(json::from_str(&json_sparse).unwrap().eq_bits(&h));
 
-            // Zip round-trip
-            let bytes = zip::write(Cursor::new(Vec::new()), [("jets_pt_eta", &h)])
+            // Stored dense ZIP & Deflated sparse ZIP round-trip
+            let stored_bytes = zip::write(Cursor::new(Vec::new()), [("jets_pt_eta", &h)])
                 .unwrap()
                 .into_inner();
-            let from_zip = zip::read(Cursor::new(bytes)).unwrap();
-            assert_eq!(from_zip["jets_pt_eta"], h);
+            let deflate_sparse_opts = zip::WriteOptions::new()
+                .with_compression(zip::Compression::Deflated)
+                .with_sparse(true);
+            let sparse_zip_bytes = zip::write_with(
+                Cursor::new(Vec::new()),
+                [("jets_pt_eta", &h)],
+                &deflate_sparse_opts,
+            )
+            .unwrap()
+            .into_inner();
+            assert!(sparse_zip_bytes.len() < stored_bytes.len());
+            assert!(zip::read(Cursor::new(stored_bytes)).unwrap()["jets_pt_eta"].eq_bits(&h));
+            assert!(zip::read(Cursor::new(sparse_zip_bytes)).unwrap()["jets_pt_eta"].eq_bits(&h));
+
+            // WeightedMean profile (with NaN variances in empty and 1-fill cells) sparse JSON + Deflate ZIP round-trip!
+            let mut prof = Histogram::zeros(
+                vec![Axis::regular(10, 0.0, 100.0).with_metadata("name", "pt")],
+                StorageType::WeightedMean,
+            )
+            .unwrap()
+            .with_metadata("name", "response_profile");
+            fill_profile_1d(
+                &mut prof,
+                &[15.0, 15.0, 55.0],
+                &[0.98, 1.02, 1.05],
+                Some(&[0.3, 0.7, 0.5]),
+            )
+            .unwrap();
+            let prof_sparse_json = json::to_string_sparse(&prof).unwrap();
+            assert!(json::from_str(&prof_sparse_json).unwrap().eq_bits(&prof));
+            let prof_zip = zip::write_with(
+                Cursor::new(Vec::new()),
+                [("response", &prof)],
+                &deflate_sparse_opts,
+            )
+            .unwrap()
+            .into_inner();
+            assert!(zip::read(Cursor::new(prof_zip)).unwrap()["response"].eq_bits(&prof));
         }
     }
 }

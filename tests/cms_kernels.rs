@@ -810,12 +810,23 @@ fn pure_rust_real_cms_nanoaod_cross_checked_against_coffea() {
     use hep_root::RootFile;
     use std::path::Path;
 
-    let path = Path::new("/Users/derekgrove/.local/skhepdata/uproot-metadata-performance.root");
-    if !path.exists() {
+    let path = std::env::var_os("HEP_COLUMNS_TESTDATA_DIR")
+        .map(|d| Path::new(&d).join("uproot-metadata-performance.root"))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| {
+                    Path::new(&h)
+                        .join(".local/skhepdata")
+                        .join("uproot-metadata-performance.root")
+                })
+                .filter(|p| p.exists())
+        });
+    let Some(path) = path else {
         return;
-    }
+    };
 
-    let rf = RootFile::open(LocalFile::open(path).unwrap()).unwrap();
+    let rf = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
     let t = rf.tree("Events").unwrap();
     let n = t.entries;
     assert_eq!(n, 6218);
